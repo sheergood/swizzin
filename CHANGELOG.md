@@ -6,6 +6,8 @@
 - README rewritten for the fork: what it adds, how to install or switch to it, everyday commands,
   where problems go, and credits to swizzin and its contributors (GPL v3 kept).
 - FORK.md: the "stop the fork's collectors" command lists all five timers.
+- README: swizzin logo, CI / real-install / lint / licence badges, panel screenshots (sample data,
+  dark and light) and a "Code quality" section saying what every push is checked with.
 
 ### Added (with the panel's sheergood-27)
 - **swizzin-disk.timer** runs `panel-disk-collect` every 3 hours at the lowest CPU and disk priority:

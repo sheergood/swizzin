@@ -1,4 +1,15 @@
-# swizzin · sheergood fork
+<p align="center"><img src=".github/assets/swizzin-logo.png" alt="swizzin" width="220"></p>
+
+<h1 align="center">swizzin · sheergood fork</h1>
+
+<p align="center">
+  <a href="https://github.com/sheergood/swizzin/actions/workflows/fork-ci.yml"><img src="https://github.com/sheergood/swizzin/actions/workflows/fork-ci.yml/badge.svg?branch=master" alt="fork CI"></a>
+  <a href="https://github.com/sheergood/swizzin/actions/workflows/os-check.yml"><img src="https://github.com/sheergood/swizzin/actions/workflows/os-check.yml/badge.svg" alt="real installs on Debian 12 and 13"></a>
+  <img src="https://img.shields.io/badge/lint-ShellCheck%20%C2%B7%20pyflakes-4c9a2a" alt="ShellCheck and pyflakes">
+  <img src="https://img.shields.io/badge/Debian-11%20%7C%2012%20%7C%2013-a81d33?logo=debian&logoColor=white" alt="Debian 11, 12, 13">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/sheergood/swizzin" alt="GPL-3.0"></a>
+  <img src="https://img.shields.io/github/last-commit/sheergood/swizzin/master" alt="last commit">
+</p>
 
 A fork of [swizzin](https://github.com/swizzin/swizzin), the light, modular seedbox installer. Every
 app, `box` command and install script from swizzin is kept. The fork adds a rebuilt web panel and
@@ -21,6 +32,15 @@ An existing swizzin server can switch to the fork; nothing else on it changes:
 sudo git -C /etc/swizzin remote set-url origin https://github.com/sheergood/swizzin.git
 sudo box update
 ```
+
+<p align="center"><img src=".github/assets/panel-apps.webp" alt="The panel's Applications card: every app's state, updates, history, rollback and holds" width="100%"></p>
+
+<table><tr>
+<td width="50%"><img src=".github/assets/panel-disk-dark.webp" alt="Memory and storage card, dark theme: disk over 30 days, growth forecast and what's using the disk"></td>
+<td width="50%"><img src=".github/assets/panel-disk-light.webp" alt="The same card in the light theme"></td>
+</tr></table>
+
+<p align="center"><sub>The panel with sample data, in the dark and light themes.</sub></p>
 
 ## What the fork adds
 
@@ -47,6 +67,18 @@ box list                  # what can be installed
 ```
 
 The panel is at `https://your-server/`. Most apps can be updated, rolled back and held from there.
+
+## Code quality
+
+Every push runs [fork CI](https://github.com/sheergood/swizzin/actions/workflows/fork-ci.yml):
+- ShellCheck on the scripts the fork touches, and bash syntax checks on every script;
+- pyflakes on the Python collectors;
+- unit tests for the update check, update history and rollback (run as root, including the symlink
+  tricks a user could try), the disk scan, fail2ban jails, Allowed Hosts and the bare-IP block.
+
+[os-check](https://github.com/sheergood/swizzin/actions/workflows/os-check.yml) does a full install on
+Debian 12 and 13 with real apps, then runs `box update`, checks every service and page, and runs
+real update and rollback cycles. Upstream changes must pass both before they reach `master`.
 
 ## More
 
