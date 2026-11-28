@@ -1,4 +1,7 @@
-<p align="center"><img src=".github/assets/swizzin-logo.png" alt="swizzin" width="220"></p>
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/swizzin-logo-light.png">
+  <img src=".github/assets/swizzin-logo.png" alt="swizzin" width="220">
+</picture></p>
 
 <h1 align="center">swizzin · sheergood fork</h1>
 
@@ -15,8 +18,8 @@ A fork of [swizzin](https://github.com/swizzin/swizzin), the light, modular seed
 app, `box` command and install script from swizzin is kept. The fork adds a rebuilt web panel and
 server-side safety, and it tests every change on real installs before it reaches `master`.
 
-**Runs on** Debian 11, 12 and 13 (Trixie), and Ubuntu 20.04, 22.04 and 24.04. Debian 12 and 13 are
-tested with a full install on every change.
+**Runs on** Debian 11, 12 and 13 (Trixie), and Ubuntu 20.04, 22.04 and 24.04. Debian 12 and 13 get a
+full test install every week, before any upstream update is taken in, and for each fork release.
 
 ## Install
 
@@ -53,8 +56,8 @@ sudo box update
 - **Security:** fail2ban jails for the panel, nginx logins, File Browser and scanners. Requests to the
   bare server IP are refused, and Sonarr, Radarr, Prowlarr and Lidarr answer only to localhost (Allowed Hosts).
 - **Debian 13 support,** with fixes for Deluge, qBittorrent and the .NET apps.
-- **Safe upstream updates:** changes from swizzin wait 7 days, pass CI and real installs on Debian 12
-  and 13, and anything touching the apps you run waits for your approval. See [FORK.md](FORK.md).
+- **Safe upstream updates:** changes from swizzin wait 7 days and must pass CI and real installs on
+  Debian 12 and 13; anything touching the apps you run also waits for your approval. See [FORK.md](FORK.md).
 
 ## Everyday use
 
@@ -78,7 +81,8 @@ Every push runs [fork CI](https://github.com/sheergood/swizzin/actions/workflows
 
 [os-check](https://github.com/sheergood/swizzin/actions/workflows/os-check.yml) does a full install on
 Debian 12 and 13 with real apps, then runs `box update`, checks every service and page, and runs
-real update and rollback cycles. Upstream changes must pass both before they reach `master`.
+real update and rollback cycles. It runs every Sunday, on every upstream update before it reaches
+`master`, and for each fork release; its badge shows the latest run on `master`.
 
 ## More
 
