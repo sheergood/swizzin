@@ -119,7 +119,7 @@ sudo -u swizzin git -C /opt/swizzin remote set-url origin https://github.com/lia
 sudo box upgrade panel
 
 # optional: stop the fork's collectors
-sudo systemctl disable --now swizzin-smart.timer swizzin-f2b.timer
+sudo systemctl disable --now swizzin-smart.timer swizzin-f2b.timer swizzin-host.timer swizzin-updates.timer swizzin-disk.timer
 ```
 
 ## Fresh install

@@ -2,6 +2,11 @@
 
 ## [sheergood-23] (Nov 28 2026)
 
+### Docs
+- README rewritten for the fork: what it adds, how to install or switch to it, everyday commands,
+  where problems go, and credits to swizzin and its contributors (GPL v3 kept).
+- FORK.md: the "stop the fork's collectors" command lists all five timers.
+
 ### Added (with the panel's sheergood-27)
 - **swizzin-disk.timer** runs `panel-disk-collect` every 3 hours at the lowest CPU and disk priority:
   - It records used, size and available for each filesystem the panel lists. 90 days are kept, and
