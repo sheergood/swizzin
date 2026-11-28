@@ -8,6 +8,8 @@
 - FORK.md: the "stop the fork's collectors" command lists all five timers.
 - README: swizzin logo, CI / real-install / lint / licence badges, panel screenshots (sample data,
   dark and light) and a "Code quality" section saying what every push is checked with.
+- README: lighter logo on GitHub's dark theme; testing claims corrected (full test installs run weekly,
+  before upstream updates and for each release, not on every push).
 
 ### Added (with the panel's sheergood-27)
 - **swizzin-disk.timer** runs `panel-disk-collect` every 3 hours at the lowest CPU and disk priority:
