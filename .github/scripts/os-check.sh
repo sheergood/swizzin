@@ -352,6 +352,44 @@ else
     row "disk usage scan (sums match df)" "❌" "$(($(date +%s) - t0))" "timer $(systemctl is-enabled swizzin-disk.timer 2>&1); $(tail -n3 "$logs/disk_scan.log" 2> /dev/null | tr '\n' ' ' | clean)"
 fi
 
+# --- 7. temperature history (swizzin-sensors.timer): collector runs as root, the panel user can read the files,
+#        a container loads no drivers, the panel's API answers from them
+t0=$(date +%s)
+if systemctl is-enabled -q swizzin-sensors.timer 2> /dev/null && step "sensors" python3 /etc/swizzin/scripts/panel-sensors-collect; then
+    note=$(python3 - << 'EOPY' 2>&1
+import grp, json, os, stat, subprocess
+problems = []
+base = "/var/lib/swizzin/sensors"
+cur = json.load(open(base + "/current.json"))
+for f in ("current.json", "recent.jsonl"):
+    st = os.stat(os.path.join(base, f))
+    if stat.S_IMODE(st.st_mode) != 0o640 or st.st_gid != grp.getgrnam("swizzin").gr_gid:
+        problems.append(f + " not 0640 root:swizzin")
+r = subprocess.run(["sudo", "-u", "swizzin", "cat", base + "/current.json"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+if r.returncode:
+    problems.append("panel user can't read current.json")
+virt = subprocess.run(["systemd-detect-virt"], stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+if virt not in ("", "none") and os.path.exists("/etc/modules-load.d/swizzin-sensors.conf"):
+    problems.append("drivers listed inside " + virt)
+api = subprocess.run(["sudo", "-u", "swizzin", "/opt/.venv/swizzin/bin/python3", "-c",
+                      "import sys; sys.path.insert(0, '/opt/swizzin'); import core.temps as t, json; print(json.dumps(t.get('1h')))"],
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+if api.returncode:
+    problems.append("panel temps: " + (api.stderr.strip().splitlines() or ["failed"])[-1][:80])
+elif not json.loads(api.stdout).get("available"):
+    problems.append("panel says no collector")
+print("; ".join(problems) if problems else "%d sensors (%s), %s" % (len(cur["sensors"]),
+      ", ".join(sorted({s["group"] for s in cur["sensors"]})) or "none in a container", virt or "bare metal"))
+EOPY
+)
+    if [[ $note == *sensors* && $note != *"not 0640"* && $note != *"can't"* && $note != *"panel "* && $note != *"drivers listed"* ]]; then
+        row "temperature history (collector + panel)" "✅" "$(($(date +%s) - t0))" "$(echo "$note" | clean)"
+    else
+        row "temperature history (collector + panel)" "❌" "$(($(date +%s) - t0))" "$(echo "$note" | tail -n2 | tr '\n' ' ' | clean)"
+    fi
+else
+    row "temperature history (collector + panel)" "❌" "$(($(date +%s) - t0))" "timer $(systemctl is-enabled swizzin-sensors.timer 2>&1); $(tail -n3 "$logs/sensors.log" 2> /dev/null | tr '\n' ' ' | clean)"
+fi
 
 {
     echo

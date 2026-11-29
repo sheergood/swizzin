@@ -52,6 +52,8 @@ sudo box update
   - live CPU, network and drive health (SMART, wear, I/O);
   - traffic history and fail2ban security;
   - disk history with a "full in about" forecast and a breakdown of what's using the disk;
+  - temperatures of the CPU, board, chipset, memory, drives and the server's controller (IPMI), over
+    up to 30 days;
   - app updates with history, one-step rollback and version holds.
 - **Security:** fail2ban jails for the panel, nginx logins, File Browser and scanners. Requests to the
   bare server IP are refused, and Sonarr, Radarr, Prowlarr and Lidarr answer only to localhost (Allowed Hosts).

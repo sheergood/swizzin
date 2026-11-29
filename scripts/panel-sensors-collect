@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+# swizzin panel — temperature history for the Temperatures card (root, standard library only)
+#
+#   panel-sensors-collect            read every sensor once and add it to the history (swizzin-sensors.timer,
+#                                    every 2 minutes)
+#   panel-sensors-collect --probe    find which read-only sensor drivers this machine needs, load them, and
+#                                    list them in /etc/modules-load.d/swizzin-sensors.conf (run on install and
+#                                    box update; nothing on a virtual machine)
+#
+# Sources, all read-only:
+#   hwmon   the kernel's sensors: CPU (coretemp/k10temp), board chips (nct67xx, it87, f718xx), chipset (pch_*),
+#           memory (jc42, spd5118), network cards, GPUs
+#   IPMI    the server's management controller (Dell iDRAC, HPE iLO, Supermicro and others) through ipmitool,
+#           only when the machine has one; nothing is ever written to it
+#   SMART   drive temperatures from swizzin-smart.timer's files (this never touches the drives itself)
+#
+# Files in /var/lib/swizzin/sensors (root:swizzin, folder 0750, files 0640):
+#   current.json   the latest reading of every sensor, with its group, label, source and limit
+#   recent.jsonl   one line per run for the last 48 hours: {"t": time, "v": {sensor id: °C}}
+#   hourly.json    per sensor and hour for the last 31 days: [min, average, max, readings]
+#   probe.json     what --probe found and loaded
+#
+# Readings that can't be real are dropped: 0 °C or less and 125 °C or more (an unconnected board input reads
+# 127), "disabled"/"no reading" controller sensors, and the coarse low/medium/high CPU states some Supermicro
+# boards report instead of a number. Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
+import fcntl
+import glob
+import grp
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+BASE = os.environ.get("SWZ_SENSORS_DIR", "/var/lib/swizzin/sensors")
+SMART_DIR = os.environ.get("SWZ_SMART_DIR", "/var/lib/swizzin/smart")
+HWMON = os.environ.get("SWZ_HWMON", "/sys/class/hwmon")
+MODLOAD = os.environ.get("SWZ_MODLOAD", "/etc/modules-load.d/swizzin-sensors.conf")
+IPMITOOL = os.environ.get("SWZ_IPMITOOL", "ipmitool")
+PANEL_GROUP = "swizzin"
+RECENT_HOURS = 48
+HOURLY_DAYS = 31
+SMART_FRESH = 30 * 60
+LOW, HIGH = 0.0, 125.0                # outside (LOW, HIGH): not a real temperature
+
+# group: label, default limit (°C) used when the sensor doesn't give its own
+GROUPS = {
+    "cpu": ("CPU", 95), "inlet": ("Air in", 42), "exhaust": ("Air out", 70), "motherboard": ("Motherboard", 80),
+    "chipset": ("Chipset", 95), "ram": ("RAM", 85), "drives": ("Drives", 70), "network": ("Network", 100),
+    "psu": ("Power supplies", 80), "gpu": ("GPU", 90), "other": ("Other", 90),
+}
+DRIVE_LIMIT = {"HDD": 60, "SSD": 70, "NVMe": 80}
+CPU_CHIPS = ("coretemp", "k10temp", "zenpower", "cpu_thermal")
+BOARD_CHIP = re.compile(r"^(nct\d|it\d|f7\d|w83|asus|gigabyte_wmi|dell_smm|thinkpad)")
+NET_CHIP = re.compile(r"^(igb|ixgbe|ice|i40e|e1000e|mlx\d|bnxt|tg3|r8169|atlantic|aq|iwlwifi|ath|mt7|txgbe|ngbe|qede|be2net)")
+GPU_CHIP = re.compile(r"^(amdgpu|radeon|nouveau|i915|xe)$")
+# Super I/O board-chip drivers the probe may load: module -> the hwmon name it creates
+SUPERIO = (("nct6775", re.compile(r"^nct\d")), ("it87", re.compile(r"^it\d")), ("f71882fg", re.compile(r"^f7\d")))
+
+
+def now():
+    return int(time.time())
+
+
+def clean_c(v):
+    """A temperature in °C, or None when it can't be a real one."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(v, 1) if LOW < v < HIGH else None
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+# --------------------------------------------------------------------------- grouping
+def group_hwmon(chip, label):
+    """Group for a kernel sensor (chip name + label), or None to leave it out."""
+    lab = label.lower()
+    if chip in CPU_CHIPS:
+        return "cpu"
+    if chip in ("drivetemp", "nvme"):
+        return None                       # drives come from SMART, once each
+    if chip.startswith("pch_") or "pch" in lab or "chipset" in lab:
+        return "chipset"
+    if chip in ("jc42", "spd5118") or "dimm" in lab:
+        return "ram"
+    if BOARD_CHIP.match(chip):
+        return "cpu" if "peci" in lab else "motherboard"
+    if NET_CHIP.match(chip):
+        return "network"
+    if GPU_CHIP.match(chip):
+        return "gpu"
+    if chip == "acpitz":
+        return "acpi"                     # often a fixed made-up value: used only when nothing else covers the board
+    return "other"
+
+
+# keyword rules for controller (IPMI) sensor names, checked in this order; the IPMI entity decides when no
+# keyword matches (Dell calls its CPU sensors just "Temp", entity 3.x)
+IPMI_RULES = (
+    ("inlet", r"inlet|ambient|intake|front"),
+    ("exhaust", r"exhaust|outlet"),
+    ("motherboard", r"\bvrm|vr\b|vreg|regulator"),
+    ("psu", r"\bpsu|\bps\s?\d|power supply|\bpwr"),
+    ("ram", r"dimm|memory|\bmem\b|\bddr"),
+    ("chipset", r"\bpch\b|chipset|\bioh\b|\bsb\b"),
+    ("cpu", r"\bcpu|\bproc|processor|\bpkg\b|\bcore\b|\bsoc\b"),
+    ("network", r"\bnic\b|\blom\b|\bocp\b|network|ethernet|mezz"),
+    ("drives", r"\bhdd|\bhd\b|\bdrive|\bdisk|backplane|\bbp\b|nvme|\bssd|m\.2"),
+    ("gpu", r"\bgpu"),
+    ("motherboard", r"system|board|\bmb\b|\bmb_|peripheral|\bpci|\bsys\b|chassis"),
+)
+IPMI_ENTITY = {3: "cpu", 7: "motherboard", 8: "ram", 32: "ram", 10: "psu", 55: "inlet", 64: "inlet", 23: "motherboard",
+               15: "motherboard", 26: "drives", 4: "drives", 11: "other", 30: "other"}
+
+
+def group_ipmi(name, entity):
+    n = name.lower().replace("_", " ").replace("-", " ")
+    for grp_key, rx in IPMI_RULES:
+        if re.search(rx, n):
+            return grp_key
+    try:
+        ent = int(str(entity).split(".")[0])
+    except ValueError:
+        ent = None
+    return IPMI_ENTITY.get(ent, "other")
+
+
+def nice_hwmon_label(chip, label, dev=""):
+    lab = label.strip()
+    if re.match(r"^temp\d+$", lab):
+        # no label from the driver: name it after what the chip is
+        short = re.sub(r"^0000:", "", dev)
+        if chip.startswith("pch_"):
+            return "Chipset (PCH)"
+        if chip in ("jc42", "spd5118"):
+            return "Memory module " + short
+        if NET_CHIP.match(chip):
+            return "Network card {} ({})".format(short, chip)
+        if GPU_CHIP.match(chip):
+            return "GPU {} ({})".format(short, chip)
+        return chip if lab == "temp1" else "{} {}".format(chip, lab)
+    special = {"SYSTIN": "System (SYSTIN)", "CPUTIN": "Near the CPU socket (CPUTIN)", "AUXTIN": "Auxiliary (AUXTIN)",
+               "PCH_CHIP_TEMP": "Chipset (PCH)", "PCH_CPU_TEMP": "PCH CPU", "PCH_MCH_TEMP": "PCH memory controller"}
+    if lab in special:
+        return special[lab]
+    m = re.match(r"PECI Agent (\d+)", lab)
+    if m:
+        return "CPU {} (PECI)".format(int(m.group(1)) + 1)
+    if re.match(r"(Package id \d+|Tctl|Tdie)$", lab):
+        return "CPU package" if lab in ("Package id 0", "Tctl", "Tdie") else "CPU package " + lab.split()[-1]
+    return lab or chip
+
+
+# --------------------------------------------------------------------------- reading
+def read_hwmon():
+    """[(id, group, label, source, °C, limit)] from /sys/class/hwmon. Per CPU package: the package reading and
+    the hottest core (not every core: a 64-core CPU would bury everything else)."""
+    out, acpi = [], []
+    for hw in sorted(glob.glob(os.path.join(HWMON, "hwmon*"))):
+        chip = _read(os.path.join(hw, "name")) or ""
+        dev = os.path.basename(os.path.realpath(os.path.join(hw, "device"))) if os.path.exists(os.path.join(hw, "device")) else hw.rsplit("/", 1)[-1]
+        cores = []
+        for inp in sorted(glob.glob(os.path.join(hw, "temp*_input")), key=lambda x: int(re.sub(r"\D", "", os.path.basename(x)) or 0)):
+            c = clean_c((lambda r: int(r) / 1000 if r and re.match(r"^-?\d+$", r) else None)(_read(inp)))
+            if c is None:
+                continue
+            label = _read(inp.replace("_input", "_label")) or os.path.basename(inp).replace("_input", "")
+            g = group_hwmon(chip, label)
+            if g is None:
+                continue
+            lim = None
+            for k in ("_crit", "_max"):
+                v = _read(inp.replace("_input", k))
+                if v and re.match(r"^\d+$", v):
+                    v = int(v) / 1000
+                    if 30 < v <= HIGH and v > c:
+                        lim = v
+                        break
+            if chip in CPU_CHIPS and re.match(r"(Core\s*\d+|Tccd\d+)$", label):
+                cores.append((c, lim))        # folded into "hottest core" below
+                continue
+            row = ("hw:{}:{}:{}".format(chip, dev, label), g, nice_hwmon_label(chip, label, dev), chip, c, lim)
+            (acpi if g == "acpi" else out).append(row)
+        if cores:
+            c, lim = max(cores)
+            m = re.match(r"coretemp\.(\d+)$", dev)
+            label = "Hottest core" if not m or m.group(1) == "0" else "Hottest core (CPU {})".format(int(m.group(1)) + 1)
+            out.append(("hw:{}:{}:hottest-core".format(chip, dev), "cpu", label, chip, c, lim))
+    if acpi and not any(r[1] == "motherboard" for r in out):
+        out += [(i, "motherboard", "ACPI zone" + ("" if len(acpi) == 1 else " {}".format(n + 1)), src, c, lim)
+                for n, (i, _, _, src, c, lim) in enumerate(acpi)]
+    return out
+
+
+def parse_ipmi(text):
+    """Rows of `ipmitool -c sdr type Temperature` (name,id,status,entity,reading)."""
+    out = []
+    for line in text.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 5:
+            continue
+        name, sid, status, entity, reading = parts[0], parts[1], parts[2].lower(), parts[3], ",".join(parts[4:])
+        if status in ("ns", "na") or not name:
+            continue
+        m = re.match(r"^(-?\d+(?:\.\d+)?)\s*degrees C", reading)
+        if not m:
+            continue                       # "Disabled", "No Reading", discrete low/medium/high states
+        c = clean_c(m.group(1))
+        if c is None:
+            continue
+        g = group_ipmi(name, entity)
+        label = name.strip()
+        if re.match(r"^temp(erature)?$", label, re.I):
+            # Dell calls every CPU sensor just "Temp": name it after its group and the entity's instance (3.1, 3.2)
+            inst = str(entity).split(".")[1] if "." in str(entity) else ""
+            label = "{} {}".format(GROUPS[g][0], inst).strip()
+        out.append(("ipmi:{}:{}".format(name, sid), g, label, "IPMI", c, None))
+    return out
+
+
+def read_ipmi():
+    if not any(os.path.exists(d) for d in ("/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0")) and "SWZ_IPMITOOL" not in os.environ:
+        return []
+    try:
+        r = subprocess.run([IPMITOOL, "-c", "sdr", "type", "Temperature"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=40, universal_newlines=True)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_ipmi(r.stdout or "")
+
+
+def read_smart(t=None):
+    t = t or now()
+    out = []
+    for f in sorted(glob.glob(os.path.join(SMART_DIR, "*.json"))):
+        try:
+            if t - os.path.getmtime(f) > SMART_FRESH:
+                continue
+            with open(f) as fh:
+                j = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        c = clean_c((j.get("temperature") or {}).get("current"))
+        if c is None:
+            continue
+        name = os.path.basename(f)[:-5]
+        proto = str((j.get("device") or {}).get("protocol") or "").upper()
+        rot = j.get("rotation_rate")
+        kind = "NVMe" if "NVME" in proto else ("HDD" if isinstance(rot, int) and rot > 0 else "SSD")
+        serial = re.sub(r"[^A-Za-z0-9_.-]", "", str(j.get("serial_number") or name))[:40]
+        model = str(j.get("model_name") or j.get("model_family") or kind)[:60]
+        out.append(("smart:" + serial, "drives", "{} · {}".format(name, model), "SMART", c, DRIVE_LIMIT[kind]))
+    return out
+
+
+def read_all(t=None):
+    rows = read_hwmon() + read_ipmi() + read_smart(t)
+    seen, sensors = set(), []
+    for sid, g, label, src, c, lim in rows:
+        if sid in seen:
+            continue
+        seen.add(sid)
+        sensors.append({"id": sid[:160], "group": g, "label": label[:80], "source": src[:24], "c": c,
+                        "limit": round(lim if lim else GROUPS[g][1], 1)})
+    return sensors
+
+
+# --------------------------------------------------------------------------- history files
+def _gid():
+    try:
+        return grp.getgrnam(PANEL_GROUP).gr_gid
+    except KeyError:
+        return None
+
+
+def _ensure_dir():
+    os.makedirs(BASE, exist_ok=True)
+    os.chmod(BASE, 0o750)
+    gid = _gid()
+    if gid is not None and os.geteuid() == 0:
+        os.chown(BASE, 0, gid)
+
+
+def _own(path):
+    os.chmod(path, 0o640)
+    gid = _gid()
+    if gid is not None and os.geteuid() == 0:
+        os.chown(path, 0, gid)
+
+
+def write_file(name, text):
+    path = os.path.join(BASE, name)
+    fd, tmp = tempfile.mkstemp(dir=BASE, prefix=".tmp-sens.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        _own(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_recent():
+    out = []
+    try:
+        with open(os.path.join(BASE, "recent.jsonl")) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("t"), int) and isinstance(r.get("v"), dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def aggregate(samples, hours, last_hour):
+    """Add every complete hour after the newest one already in `hours` (and before `last_hour`, the hour now
+    under way): per sensor [min, average, max, readings]."""
+    done = max([int(h) for h in hours] or [0])
+    by_hour = {}
+    for s in samples:
+        h = s["t"] - s["t"] % 3600
+        if h <= done or h >= last_hour:
+            continue
+        for sid, c in s["v"].items():
+            c = clean_c(c)
+            if c is None:
+                continue
+            b = by_hour.setdefault(h, {}).setdefault(sid, [c, 0.0, c, 0])
+            b[0] = min(b[0], c)
+            b[2] = max(b[2], c)
+            b[1] += c
+            b[3] += 1
+    for h, sens in by_hour.items():
+        hours[str(h)] = {sid: [b[0], round(b[1] / b[3], 1), b[2], b[3]] for sid, b in sens.items()}
+    return hours
+
+
+def collect(t=None):
+    t = t or now()
+    _ensure_dir()
+    sensors = read_all(t)
+    lock = os.open(os.path.join(BASE, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        write_file("current.json", json.dumps({"t": t, "sensors": sensors}, separators=(",", ":")))
+        line = json.dumps({"t": t, "v": {s["id"]: s["c"] for s in sensors}}, separators=(",", ":")) + "\n"
+        path = os.path.join(BASE, "recent.jsonl")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        with os.fdopen(fd, "a") as f:
+            f.write(line)
+        _own(path)
+        # once an hour: roll the finished hours up, keep 48 hours of readings and 31 days of hours
+        hourly_path = os.path.join(BASE, "hourly.json")
+        try:
+            with open(hourly_path) as f:
+                hdoc = json.load(f)
+        except (OSError, ValueError):
+            hdoc = {}
+        hours = hdoc.get("hours") if isinstance(hdoc.get("hours"), dict) else {}
+        labels = hdoc.get("sensors") if isinstance(hdoc.get("sensors"), dict) else {}
+        this_hour = t - t % 3600
+        if int(hdoc.get("rolled") or 0) < this_hour:
+            samples = read_recent()
+            aggregate(samples, hours, this_hour)
+            cut = this_hour - HOURLY_DAYS * 86400
+            hours = {h: v for h, v in hours.items() if int(h) >= cut}
+            for s in sensors:
+                labels[s["id"]] = {k: s[k] for k in ("group", "label", "source", "limit")}
+            live = {sid for v in hours.values() for sid in v} | {s["id"] for s in sensors}
+            labels = {k: v for k, v in labels.items() if k in live}
+            write_file("hourly.json", json.dumps({"rolled": this_hour, "hours": hours, "sensors": labels}, separators=(",", ":")))
+            keep = [s for s in samples if s["t"] >= t - RECENT_HOURS * 3600]
+            write_file("recent.jsonl", "".join(json.dumps(s, separators=(",", ":")) + "\n" for s in keep))
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        os.close(lock)
+    return sensors
+
+
+# --------------------------------------------------------------------------- --probe: which drivers to load
+def run(cmd, timeout=120):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, universal_newlines=True)
+        return r.returncode, r.stdout or ""
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+
+
+def hwmon_names():
+    return {(_read(os.path.join(h, "name")) or "") for h in glob.glob(os.path.join(HWMON, "hwmon*"))}
+
+
+def chip_has_readings(rx):
+    for h in glob.glob(os.path.join(HWMON, "hwmon*")):
+        if rx.match(_read(os.path.join(h, "name")) or ""):
+            for inp in glob.glob(os.path.join(h, "temp*_input")):
+                v = _read(inp)
+                if v and re.match(r"^-?\d+$", v) and clean_c(int(v) / 1000) is not None:
+                    return True
+    return False
+
+
+def loaded_modules():
+    return {line.split()[0] for line in (_read("/proc/modules") or "").splitlines() if line.strip()}
+
+
+def probe():
+    result = {"at": now(), "virtual": None, "bmc": False, "modules": [], "tried": {}}
+    rc, virt = run(["systemd-detect-virt"], 15)
+    virt = virt.strip()
+    if rc == 0 and virt and virt != "none":
+        result["virtual"] = virt          # a virtual machine: the host's sensors aren't visible here
+        return result
+    rc, dmi = run(["dmidecode", "-t", "38"], 30)
+    # a management controller shows up in the SMBIOS (type 38), the ACPI SPMI table, or as /dev/ipmi0
+    result["bmc"] = (rc == 0 and "IPMI Device Information" in dmi) or os.path.exists("/sys/firmware/acpi/tables/SPMI") \
+        or os.path.exists("/dev/ipmi0")
+    keep = []
+    if result["bmc"]:
+        # a management controller: it owns the board's sensors, so board-chip drivers are left alone
+        # (panel_sensors_setup installs ipmitool for it)
+        for mod in ("ipmi_si", "ipmi_devintf"):
+            rc, out = run(["modprobe", mod], 60)
+            result["tried"][mod] = "ok" if rc == 0 else out.strip()[-160:]
+        if os.path.exists("/dev/ipmi0"):
+            keep += ["ipmi_si", "ipmi_devintf"]
+    else:
+        before = loaded_modules()
+        for mod, rx in SUPERIO:
+            if chip_has_readings(rx):
+                keep.append(mod)
+                result["tried"][mod] = "already loaded"
+                continue
+            rc, out = run(["modprobe", mod], 60)
+            time.sleep(1)
+            if rc == 0 and chip_has_readings(rx):
+                keep.append(mod)
+                result["tried"][mod] = "found a chip"
+            else:
+                result["tried"][mod] = "no chip"
+                if mod not in before:
+                    run(["modprobe", "-r", mod], 60)
+    names = hwmon_names()
+    cpuinfo = _read("/proc/cpuinfo") or ""
+    for mod, vendor in (("coretemp", "GenuineIntel"), ("k10temp", "AuthenticAMD")):
+        if vendor in cpuinfo and mod not in names:
+            rc, _ = run(["modprobe", mod], 60)
+            if rc == 0 and mod in hwmon_names():
+                keep.append(mod)
+    result["modules"] = keep
+    if keep:
+        os.makedirs(os.path.dirname(MODLOAD), exist_ok=True)
+        with open(MODLOAD, "w") as f:
+            f.write("# swizzin panel: read-only temperature sensor drivers this machine has (panel-sensors-collect --probe)\n")
+            f.write("".join(m + "\n" for m in keep))
+        os.chmod(MODLOAD, 0o644)
+    elif os.path.exists(MODLOAD):
+        os.unlink(MODLOAD)
+    _ensure_dir()
+    write_file("probe.json", json.dumps(result, separators=(",", ":")))
+    return result
+
+
+def main(argv):
+    if "--probe" in argv:
+        r = probe()
+        print("virtual machine ({}): no sensors to load".format(r["virtual"]) if r["virtual"] else
+              "sensor drivers: {}".format(", ".join(r["modules"]) or "none needed"))
+    collect()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

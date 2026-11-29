@@ -16,6 +16,7 @@ Licensed under GPL-3.0 like upstream; every change is listed in `CHANGELOG.md` u
 | Debian releases | 11, 12 | 11, 12, **13 (Trixie)** — 12 and 13 tested with real installs (`os-check`) |
 | Apps | all | all — unchanged from upstream |
 | Drive health | — | `swizzin-smart.timer` → `/var/lib/swizzin/smart/*.json`; SSD wear level, HDD SMART table |
+| Temperatures | — | `swizzin-sensors.timer` (every 2 min) → `/var/lib/swizzin/sensors/`; CPU, board, chipset, RAM, drives and the server controller's (IPMI) sensors, 48 h of readings + 31 days hourly |
 | Traffic stats | Panel table | Today / week / 7 days / month / all time + 7-day chart from vnstat |
 | Security | — | fail2ban jails and recent bans (`swizzin-f2b.timer` → `/var/lib/swizzin/fail2ban.json`) |
 | Updates | — | non-fatal panel extras, panel backup + health check + auto-rollback, CI |
@@ -119,7 +120,7 @@ sudo -u swizzin git -C /opt/swizzin remote set-url origin https://github.com/lia
 sudo box upgrade panel
 
 # optional: stop the fork's collectors
-sudo systemctl disable --now swizzin-smart.timer swizzin-f2b.timer swizzin-host.timer swizzin-updates.timer swizzin-disk.timer
+sudo systemctl disable --now swizzin-smart.timer swizzin-f2b.timer swizzin-host.timer swizzin-updates.timer swizzin-disk.timer swizzin-sensors.timer
 ```
 
 ## Fresh install
@@ -181,6 +182,8 @@ PLACE_LOOKUPS = False        # never contact ipwho.is / ipinfo.io / open-meteo
 systemctl list-timers swizzin-smart.timer      # when SMART data last refreshed
 ls -l /var/lib/swizzin/smart/                  # one JSON per physical disk
 systemctl list-timers swizzin-f2b.timer        # fail2ban snapshot (every 2 min)
+sudo python3 /etc/swizzin/scripts/panel-sensors-collect --probe   # re-check which sensor drivers to load
+cat /etc/modules-load.d/swizzin-sensors.conf  # the sensor drivers loaded at boot
 journalctl -u panel -n 50                      # panel errors
 vnstat -d 7                                    # the numbers behind the "Data transferred" card
 ```

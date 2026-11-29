@@ -67,6 +67,12 @@ if [[ -f /install/.panel.lock ]]; then
         echo_progress_done
     fi
 
+    if [[ ! -f /etc/systemd/system/swizzin-sensors.timer ]]; then
+        echo_progress_start "Adding temperature history for the panel"
+        (panel_sensors_setup) || echo_warn "temperature history setup failed; the Temperatures card will show live readings only"
+        echo_progress_done
+    fi
+
     if [[ ! -f /etc/systemd/system/swizzin-f2b.timer ]]; then
         echo_progress_start "Adding fail2ban snapshot for the panel"
         (panel_f2b_setup) || echo_warn "fail2ban snapshot setup failed; the Security card will be empty"

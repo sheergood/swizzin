@@ -1,5 +1,42 @@
 # Changelog
 
+## [sheergood-24] (Nov 29 2026)
+
+### Added (with the panel's sheergood-29)
+- **swizzin-sensors.timer** runs `panel-sensors-collect` every 2 minutes at the lowest CPU and disk
+  priority. It reads, without writing anything to the hardware:
+  - the kernel's sensors: CPU (coretemp, k10temp), board chips (nct67xx, it87, f718xx), chipset (PCH),
+    memory modules (jc42, spd5118), network cards and GPUs;
+  - the server's management controller (Dell iDRAC, HPE iLO, Supermicro and others) through
+    `ipmitool sdr`, when the server has one. Sensors are grouped by name and by IPMI entity, so Dell's
+    "Temp" sensors count as CPU 1 and CPU 2, HPE's "P1 DIMM" as RAM and Supermicro's "VRM" as board;
+  - drive temperatures from swizzin-smart.timer's SMART files (the drives aren't asked again).
+- Readings that can't be real are dropped: 0°C or less, 125°C or more (an unconnected input reads 127),
+  "disabled" or "no reading" controller sensors, and the low/medium/high CPU states some Supermicro
+  boards report instead of a number. Per CPU it keeps the package and the hottest core.
+- Files in `/var/lib/swizzin/sensors` (0640 root:swizzin): the latest reading, 48 hours of readings,
+  and per hour each sensor's lowest, average and highest for 31 days (about 1 MB for 10 sensors).
+- On setup it checks which read-only sensor drivers the machine needs, loads them and lists them in
+  `/etc/modules-load.d/swizzin-sensors.conf` for later boots:
+  - nothing on a virtual machine or container;
+  - on a server with a management controller, only `ipmi_si` and `ipmi_devintf` (and installs
+    `ipmitool`); board-chip drivers are left alone there;
+  - otherwise it tries nct6775, it87 and f71882fg and keeps only those that find a chip with real
+    readings, unloading the rest. Re-run with `sudo python3 /etc/swizzin/scripts/panel-sensors-collect --probe`.
+- It's set up on install and on `box update`, and removed with the panel (with its driver list).
+
+### Tested
+- `test-sensors-collect.py`: the Intel DH67BL's real readings (AUXTIN 127 and the 0°C inputs dropped,
+  PECI as CPU, PCH as chipset), Dell, HPE and Supermicro controller output, unlabelled chips, the
+  hourly lowest/average/highest exactly right, 48-hour and 31-day limits, file permissions, and the driver
+  check on a VM, a server with a controller and a board with a chip.
+- os-check on Debian 12 and 13: the collector runs, the panel user can read the files, nothing is loaded in
+  a container, and the panel reads them.
+
+### Docs
+- FORK.md: the Temperatures row, the new timer in the "stop the collectors" command, and how to re-check
+  the drivers.
+
 ## [sheergood-23] (Nov 28 2026)
 
 ### Docs

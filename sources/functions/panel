@@ -127,6 +127,57 @@ function panel_disk_remove() {
     systemctl daemon-reload
 }
 
+# Temperatures card: every 2 minutes root reads the CPU, board, chipset, memory, network and controller (IPMI)
+# sensors plus the drive temperatures swizzin-smart.timer already has, and keeps 48 hours of readings and 31 days
+# of hourly min/average/max in /var/lib/swizzin/sensors. Setup loads the read-only sensor drivers this machine
+# needs once and lists them in /etc/modules-load.d/swizzin-sensors.conf for later boots (nothing on a VM; on
+# servers with a management controller only its ipmi drivers, plus ipmitool).
+function panel_sensors_setup() {
+    mkdir -p /var/lib/swizzin
+    if [[ "$(systemd-detect-virt 2> /dev/null)" == "none" ]]; then
+        if [[ -e /dev/ipmi0 || -e /sys/firmware/acpi/tables/SPMI ]] || dmidecode -t 38 2> /dev/null | grep -q "IPMI Device Information"; then
+            command -v ipmitool > /dev/null 2>&1 || apt_install ipmitool || echo_warn "ipmitool didn't install; the server controller's sensors will be missing"
+        fi
+    fi
+    timeout 300 /usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect --probe >> ${log} 2>&1 || echo_warn "sensor driver check didn't finish; the Temperatures card shows what the system already has"
+    cat > /etc/systemd/system/swizzin-sensors.service << 'EOSVC'
+[Unit]
+Description=swizzin panel temperature history
+Documentation=https://github.com/sheergood/swizzin
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=90
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect
+EOSVC
+
+    cat > /etc/systemd/system/swizzin-sensors.timer << 'EOTMR'
+[Unit]
+Description=Temperatures for the swizzin panel, every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOTMR
+
+    systemctl daemon-reload
+    systemctl enable -q --now swizzin-sensors.timer >> ${log} 2>&1
+}
+
+function panel_sensors_remove() {
+    systemctl disable -q --now swizzin-sensors.timer > /dev/null 2>&1
+    rm -f /etc/systemd/system/swizzin-sensors.service /etc/systemd/system/swizzin-sensors.timer \
+        /etc/modules-load.d/swizzin-sensors.conf
+    rm -rf /var/lib/swizzin/sensors
+    systemctl daemon-reload
+}
+
 # Root timer for things only root can read: memory module details (dmidecode) for the server specs
 # popover, and Plex's local token (0640 root:swizzin) for the "Now playing" card.
 function panel_host_setup() {
