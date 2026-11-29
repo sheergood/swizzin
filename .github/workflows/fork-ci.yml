@@ -114,6 +114,7 @@ jobs:
           python3 -m pyflakes scripts/panel-sensors-collect .github/scripts/test-sensors-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-sensors-collect .github/scripts/test-sensors-collect.py; }
           python3 -W error::ResourceWarning .github/scripts/test-sensors-collect.py
           sudo python3 .github/scripts/test-sensors-collect.py
+          sudo bash .github/scripts/test-sensors-setup.sh
       - name: rollback copies, history, holds and *arr updates (as root, with the symlink tricks a user could try)
         run: |
           pip install -q pyflakes 2> /dev/null || true

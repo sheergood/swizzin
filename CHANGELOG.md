@@ -1,5 +1,21 @@
 # Changelog
 
+## [sheergood-25] (Nov 29 2026)
+
+### Fixed
+- `box update` on a server with a management controller (IPMI) could stop at "Adding temperature
+  history for the panel" with "dpkg database is locked by apt-get" when another apt (for example
+  unattended-upgrades) was running. Installing `ipmitool` then aborted the whole step, so the temperature
+  timer was never created. Now:
+  - the timer is created first, so the history always starts;
+  - the `ipmitool` install waits up to 5 minutes for the package lock to be free;
+  - if it still can't install, that only leaves out the controller's sensors (with a warning), and the
+    next `box update` installs it and loads the controller's drivers.
+
+### Tested
+- `test-sensors-setup.sh` (fork CI, as root): with the lock busy and an `apt_install` that exits like the
+  real one, setup still finishes, writes and enables the timer, and runs the driver check.
+
 ## [sheergood-24] (Nov 29 2026)
 
 ### Added (with the panel's sheergood-29)

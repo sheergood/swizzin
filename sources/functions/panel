@@ -132,14 +132,11 @@ function panel_disk_remove() {
 # of hourly min/average/max in /var/lib/swizzin/sensors. Setup loads the read-only sensor drivers this machine
 # needs once and lists them in /etc/modules-load.d/swizzin-sensors.conf for later boots (nothing on a VM; on
 # servers with a management controller only its ipmi drivers, plus ipmitool).
+#
+# Order matters: the timer is created first, so nothing after it (a busy package lock, a slow driver check)
+# can leave the server without temperature history.
 function panel_sensors_setup() {
     mkdir -p /var/lib/swizzin
-    if [[ "$(systemd-detect-virt 2> /dev/null)" == "none" ]]; then
-        if [[ -e /dev/ipmi0 || -e /sys/firmware/acpi/tables/SPMI ]] || dmidecode -t 38 2> /dev/null | grep -q "IPMI Device Information"; then
-            command -v ipmitool > /dev/null 2>&1 || apt_install ipmitool || echo_warn "ipmitool didn't install; the server controller's sensors will be missing"
-        fi
-    fi
-    timeout 300 /usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect --probe >> ${log} 2>&1 || echo_warn "sensor driver check didn't finish; the Temperatures card shows what the system already has"
     cat > /etc/systemd/system/swizzin-sensors.service << 'EOSVC'
 [Unit]
 Description=swizzin panel temperature history
@@ -168,6 +165,38 @@ EOTMR
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-sensors.timer >> ${log} 2>&1
+    panel_sensors_ipmitool
+    timeout 300 /usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect --probe >> ${log} 2>&1 || echo_warn "sensor driver check didn't finish; the Temperatures card shows what the system already has"
+}
+
+# True on a physical server with a management controller (IPMI): SMBIOS type 38, the ACPI SPMI table, or
+# the device already there.
+function _panel_has_bmc() {
+    [[ "$(systemd-detect-virt 2> /dev/null)" == "none" ]] || return 1
+    [[ -e /dev/ipmi0 || -e /sys/firmware/acpi/tables/SPMI ]] && return 0
+    dmidecode -t 38 2> /dev/null | grep -q "IPMI Device Information"
+}
+
+# ipmitool for the controller's sensors. Never fatal: it waits up to 5 minutes for another apt/dpkg
+# (unattended-upgrades, a second install) to let go of the package lock, installs in a subshell so
+# apt_install's exit can't stop the caller, and if it still can't, the next box update tries again.
+function panel_sensors_ipmitool() {
+    command -v ipmitool > /dev/null 2>&1 && return 0
+    _panel_has_bmc || return 0
+    local i
+    for i in $(seq 1 60); do
+        if command -v lsof > /dev/null 2>&1 && lsof /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock > /dev/null 2>&1; then
+            [[ $i == 1 ]] && echo_info "Another apt is installing packages; waiting for it to finish (up to 5 minutes)"
+            sleep 5
+            continue
+        fi
+        break
+    done
+    if (apt_install ipmitool) && command -v ipmitool > /dev/null 2>&1; then
+        return 0
+    fi
+    echo_warn "ipmitool didn't install (the package lock may still be busy); temperatures from the server's controller will be added on the next box update"
+    return 0
 }
 
 function panel_sensors_remove() {
