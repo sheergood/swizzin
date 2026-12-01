@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Tests for scripts/panel-upgrade-lib: rollback copies (program + data, read and written as the files'
 # owner), the symlink and ownership tricks a user on a shared box could try, the update history,
-# holds, the update check leaving a running job alone, and the *arr update flow against a fake Servarr API.
+# holds, the update check leaving a running job alone, and the *arr update flow against a fake Servarr API
+# (with fake time for updates that take minutes, so nothing really waits).
 # Needs root (it creates two throwaway users); run on a throwaway machine:  sudo python3 test-upgrade-lib.py
 import contextlib
 import fcntl
@@ -300,28 +301,33 @@ class Autobrr(Base):
         os.chmod(self.F("/usr/bin"), 0o755)
 
 
+def prowlarr_files(t):
+    """A Prowlarr install of test user 1 in t's fake filesystem: program folder, unit and live database."""
+    prog = t.F("/opt/Prowlarr")
+    os.makedirs(prog + "/bin")
+    put(prog + "/Prowlarr", "exe-old", mode=0o755)
+    put(prog + "/bin/Prowlarr.Core.dll", "core-old")
+    own_tree(prog, t.u1)
+    data = "/home/{}/.config/Prowlarr".format(U1)
+    os.makedirs(t.F(data))
+    own_tree(t.F("/home/{}/.config".format(U1)), t.u1)
+    put(t.F("/etc/systemd/system/prowlarr.service"),
+        "[Service]\nUser={}\nExecStart=/opt/Prowlarr/Prowlarr -nobrowser -data={}\n".format(U1, data))
+    t.db = t.F(data + "/prowlarr.db")
+    con = sqlite3.connect(t.db)
+    con.execute("pragma journal_mode=wal")
+    con.execute("create table t (v text)")
+    con.execute("insert into t values ('old')")
+    con.commit()
+    con.close()
+    for f in os.listdir(t.F(data)):
+        os.chown(os.path.join(t.F(data), f), t.u1.pw_uid, t.u1.pw_gid)
+
+
 class Servarr(Base):
     def setUp(self):
         super().setUp()
-        prog = self.F("/opt/Prowlarr")
-        os.makedirs(prog + "/bin")
-        put(prog + "/Prowlarr", "exe-old", mode=0o755)
-        put(prog + "/bin/Prowlarr.Core.dll", "core-old")
-        own_tree(prog, self.u1)
-        data = "/home/{}/.config/Prowlarr".format(U1)
-        os.makedirs(self.F(data))
-        own_tree(self.F("/home/{}/.config".format(U1)), self.u1)
-        put(self.F("/etc/systemd/system/prowlarr.service"),
-            "[Service]\nUser={}\nExecStart=/opt/Prowlarr/Prowlarr -nobrowser -data={}\n".format(U1, data))
-        self.db = self.F(data + "/prowlarr.db")
-        con = sqlite3.connect(self.db)
-        con.execute("pragma journal_mode=wal")
-        con.execute("create table t (v text)")
-        con.execute("insert into t values ('old')")
-        con.commit()
-        con.close()
-        for f in os.listdir(self.F(data)):
-            os.chown(os.path.join(self.F(data), f), self.u1.pw_uid, self.u1.pw_gid)
+        prowlarr_files(self)
 
     def test_program_folder_and_live_database(self):
         complete, reason = self.lib.snap_save("prowlarr", "new")
@@ -441,26 +447,46 @@ class FakeArr(http.server.BaseHTTPRequestHandler):
         s = self.state
         if self.headers.get("X-Api-Key") != "k" * 32:
             return self._send(401, {})
+        # with a fake clock: a timeline in (fake) seconds since the update was asked for
+        t = s["clock"].now - s["asked"] if "clock" in s and "asked" in s else None
         if self.path.endswith("/system/status"):
+            if t is not None:
+                if s.get("down") and s["down"][0] <= t < s["down"][1]:
+                    return self._send(503, {})
+                if s.get("new_at") is not None and t >= s["new_at"]:
+                    s["version"] = s["target"]
+                st = {"version": s["version"]}
+                if s.get("start_time"):
+                    restarted = s.get("restart_at") is not None and t >= s["restart_at"]
+                    st["startTime"] = "2026-12-01T10:00:00Z" if restarted else s["start_time"]
+                return self._send(200, st)
             s["polls"] = s.get("polls", 0) + 1
             if s.get("updating") and s["polls"] > 3:
                 s["version"] = s["target"]
-            return self._send(200, {"version": s["version"]})
+            return self._send(200, {"version": s["version"], "startTime": s.get("start_time")})
         if self.path.endswith("/update"):
             return self._send(200, [{"version": v} for v in s["available"]])
         if "/command/" in self.path:
+            if t is not None:
+                if s.get("gone_at") is not None and t >= s["gone_at"]:
+                    return self._send(404, {})        # commands don't outlive a restart
+                done = t >= s.get("complete_at", 0)
+                return self._send(200, {"status": "completed" if done else "started",
+                                        "message": s.get("cmd_message") if done else "Downloading update"})
             return self._send(200, {"status": s.get("cmd_status", "started"), "message": s.get("cmd_message")})
         return self._send(404, {})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         self.state["posted"] = body
+        if "clock" in self.state:
+            self.state["asked"] = self.state["clock"].now
         if not self.state.get("broken"):
             self.state["updating"] = True
         self._send(201, {"id": 7})
 
 
-class ArrUpdate(Base):
+class ArrServer(Base):
     def setUp(self):
         super().setUp()
         self.srv = http.server.HTTPServer(("127.0.0.1", 0), FakeArr)
@@ -474,6 +500,8 @@ class ArrUpdate(Base):
         self.srv.shutdown()
         super().tearDown()
 
+
+class ArrUpdate(ArrServer):
     def test_update_installs(self):
         rc, msg, frm, to = self.lib.arr_update("prowlarr")
         self.assertEqual((rc, frm, to), (0, "2.6.5.1", "2.7.0.1"), msg)
@@ -498,6 +526,104 @@ class ArrUpdate(Base):
         FakeArr.state.update(available=["2.6.5.1"])
         rc, _, frm, to = self.lib.arr_update("prowlarr")
         self.assertEqual((rc, frm, to), (100, "2.6.5.1", "2.6.5.1"))
+
+
+class Clock:
+    """Fake time for the lib: sleeping only moves the clock on."""
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
+class SlowArrUpdate(ArrServer):
+    """Servarr marks its update command completed as soon as its updater has started; the app only stops,
+    gets replaced and starts again after that, which can take minutes on a slow server."""
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock()
+        self.lib.time = self.clock
+        self.lib.ARR_POLL = 5
+        self.lib.ARR_TIMEOUT = 15 * 60
+        self.updater = (None, None)          # fake seconds after asking while Prowlarr.Update runs
+        self.lib.arr_updater_running = self.updater_running
+        FakeArr.state.update(clock=self.clock, start_time="2026-12-01T09:00:00Z", complete_at=3)
+
+    def updater_running(self, app):
+        self.assertEqual(app, "prowlarr")
+        a, b = self.updater
+        return a is not None and a <= self.elapsed() < b
+
+    def elapsed(self):
+        return self.clock.now - FakeArr.state["asked"]
+
+    def test_slow_update_is_waited_for_and_keeps_its_rollback_copy(self):
+        prowlarr_files(self)
+        self.assertTrue(self.lib.snap_save("prowlarr", "new")[0])
+        # completed after 3 s; the updater stops Prowlarr at 150 s and the new version answers at 200 s
+        self.updater = (3, 195)
+        FakeArr.state.update(down=(150, 200), new_at=200, restart_at=200, gone_at=200)
+        rc, msg, frm, to = self.lib.arr_update("prowlarr")
+        self.assertEqual((rc, frm, to), (0, "2.6.5.1", "2.7.0.1"), msg)
+        self.assertGreaterEqual(self.elapsed(), 200)
+        put(self.F("/opt/Prowlarr/bin/Prowlarr.Core.dll"), "core-2.7.0.1", self.u1)    # what the updater replaced
+        # what panel-upgrade-run does with rc 0: the copy is kept for the Roll back button
+        self.assertTrue(self.lib.snap_keep("prowlarr", frm, to))
+        rb = self.lib.read_json(os.path.join(self.base, "rollback.json"), {})
+        self.assertEqual((rb["prowlarr"]["previous"], rb["prowlarr"]["current"]), ("2.6.5.1", "2.7.0.1"))
+
+    def test_slow_update_without_a_visible_updater(self):
+        # the updater isn't seen (a process name this doesn't know): Prowlarr only restarts after 2 minutes
+        FakeArr.state.update(down=(150, 170), new_at=170, restart_at=170)
+        rc, msg, _, to = self.lib.arr_update("prowlarr")
+        self.assertEqual((rc, to), (0, "2.7.0.1"), msg)
+
+    def test_restart_on_the_old_version_fails_promptly(self):
+        # the updater gives up and starts the old version again: the command is gone (404) after the
+        # restart, and this Prowlarr doesn't say when it started
+        FakeArr.state.update(start_time=None, cmd_message="Restarting Prowlarr to apply updates", gone_at=70)
+        self.updater = (3, 65)
+        rc, msg, frm, to = self.lib.arr_update("prowlarr")
+        self.assertEqual((rc, frm, to), (1, "2.6.5.1", None), msg)
+        self.assertIn("restarted still on 2.6.5.1", msg)
+        self.assertIn("2.7.0.1", msg)
+        self.assertLess(self.elapsed(), 150)          # not the full 15 minutes
+
+    def test_restart_seen_from_its_start_time(self):
+        FakeArr.state.update(restart_at=60)
+        self.updater = (3, 55)
+        rc, msg, _, _ = self.lib.arr_update("prowlarr")
+        self.assertEqual(rc, 1, msg)
+        self.assertIn("restarted still on 2.6.5.1", msg)
+        self.assertLess(self.elapsed(), 150)
+
+    def test_completed_without_restart_or_updater_is_unchanged(self):
+        FakeArr.state.update(cmd_message="No update available")
+        rc, msg, frm, to = self.lib.arr_update("prowlarr")
+        self.assertEqual((rc, frm, to), (100, "2.6.5.1", "2.6.5.1"))
+        self.assertEqual(msg, "No update available")
+        self.assertGreaterEqual(self.elapsed(), 180)
+        self.assertLess(self.elapsed(), 240)
+
+
+class UpdaterProcess(Base):
+    def test_updater_is_found_by_its_name(self):
+        self.assertFalse(self.lib.arr_updater_running("prowlarr"))
+        p = subprocess.Popen(["bash", "-c", "exec -a /tmp/prowlarr_update/Prowlarr.Update sleep 30"])
+        try:
+            for _ in range(100):
+                if self.lib.arr_updater_running("prowlarr"):
+                    break
+                threading.Event().wait(0.05)
+            self.assertTrue(self.lib.arr_updater_running("prowlarr"))
+            self.assertFalse(self.lib.arr_updater_running("sonarr"))
+        finally:
+            p.kill()
+            p.wait()
 
 
 if __name__ == "__main__":

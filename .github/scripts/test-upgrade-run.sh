@@ -8,6 +8,8 @@
 #   - Roll back puts back the old program AND its old database, holds the app, and the hold is honoured
 #   - a rollback whose app doesn't come up is undone (the newer version runs again, the copy stays)
 #   - an upgrade whose app doesn't come back puts back program and data, and keeps no rollback copy
+#   - an upgrade whose script hangs and whose job then gets SIGTERM (systemd's start timeout or a stop)
+#     puts back program and data, says so in the history, stops the script, and leaves no copy behind
 #   - without free space for a copy of the data nothing is upgraded, and the reason says so
 #   - hold / release through panel-upgrade say when they fail
 #   - an apt "upgrade" that leaves the same version installed is reported as unchanged, not as done
@@ -79,6 +81,10 @@ flock -n $U/.job-autobrr.lock true && touch $u/unlocked
 echo new > /usr/bin/autobrr; printf '#!/bin/sh\necho "Version: 1.1"\n' > /usr/bin/autobrrctl
 echo migrated-schema > $cfg/autobrr.db
 chown ${master}: $cfg/autobrr.db
+if [[ -f $u/hang ]]; then # half done, then stuck (a download or apt that never returns)
+    touch $u/hanging
+    exec -a swz-upgrade-hang sleep 3600
+fi
 systemctl try-restart autobrr@${master}
 EOF
 cp -a /usr/bin/autobrr /tmp/autobrr.ci-keep 2> /dev/null || true
@@ -92,7 +98,7 @@ reset() {
     echo wal > "$cfg/autobrr.db-wal"
     chown "${master}:" "$cfg/autobrr.db" "$cfg/autobrr.db-wal"
     touch "$u/autobrr@${master}"
-    rm -f "$u/broken" "$u/brokenold" "$u/checkfails" "$u/noop" "$u/unlocked"
+    rm -f "$u/broken" "$u/brokenold" "$u/checkfails" "$u/noop" "$u/unlocked" "$u/hang" "$u/hanging"
     rm -rf "$U/snap/autobrr" "$U/holds.json"
     systemctl start swizzin-updates.service
 }
@@ -161,6 +167,37 @@ bash "$repo/scripts/panel-upgrade-run" autobrr
 [[ $(last) == "upgrade restored 1.0 None" ]] || fail "history says '$(last)'"
 ! grep -q '"autobrr"' "$U/rollback.json" || fail "rollback offered after a failed upgrade"
 echo "ok: broken upgrade restores program and data"
+
+reset
+touch "$u/hang"
+# as systemd runs it: its own session; a start timeout or a stop sends SIGTERM
+setsid bash "$repo/scripts/panel-upgrade-run" autobrr --by "$master" &
+job=$!
+for ((i = 0; i < 300; i++)); do
+    [[ -f $u/hanging ]] && break
+    sleep 0.1
+done
+[[ -f $u/hanging ]] || fail "test broken: the upgrade script never started"
+[[ $(cat /usr/bin/autobrr) == new ]] || fail "test broken: the upgrade didn't get half way"
+kill -TERM -- "-$job"
+# like systemd, wait for every process of the job, not just its first one (flock, which ends at once)
+for ((i = 0; i < 600; i++)); do
+    pgrep -s "$job" > /dev/null || break
+    sleep 0.1
+done
+! pgrep -s "$job" > /dev/null || fail "the interrupted job is still running a minute after SIGTERM"
+wait "$job" || true
+[[ $(state autobrr) == failed ]] || fail "an interrupted upgrade was reported $(state autobrr)"
+grep -q "interrupted; the previous version was put back" "$U/autobrr.json" || fail "the state doesn't say so: $(cat "$U/autobrr.json")"
+[[ $(cat /usr/bin/autobrr) == old ]] || fail "old program not put back after the job was interrupted"
+[[ $(cat "$cfg/autobrr.db") == old-schema && $(cat "$cfg/autobrr.db-wal") == wal ]] || fail "old database not put back after the job was interrupted"
+[[ -f $u/autobrr@${master} ]] || fail "autobrr left stopped after an interrupted upgrade"
+[[ $(last) == "upgrade failed 1.0 None" ]] || fail "history says '$(last)'"
+python3 -c "import json,sys; m=json.load(open(sys.argv[1]))['entries'][0]['message']; sys.exit('interrupted' not in m or 'put back' not in m)" "$U/history.json" ||
+    fail "the history doesn't say it was interrupted"
+[[ ! -e $U/snap/autobrr/new ]] || fail "the interrupted upgrade's copy was left behind"
+! pgrep -f swz-upgrade-hang > /dev/null || fail "the stuck upgrade script was left running"
+echo "ok: an interrupted upgrade puts the previous version back"
 
 reset
 SWZ_SPACE_MARGIN=$((1 << 50)) bash "$repo/scripts/panel-upgrade-run" autobrr

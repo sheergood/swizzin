@@ -36,7 +36,7 @@ jobs:
       - name: shellcheck the panel's update scripts (warnings too)
         run: shellcheck -S warning -x scripts/panel-upgrade scripts/panel-upgrade-run
       - name: python collectors
-        run: python3 -m py_compile scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect
+        run: python3 -m py_compile scripts/panel-f2b-known-ip scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect
       - name: update check (all sources faked)
         run: python3 .github/scripts/test-panel-updates.py && python3 .github/scripts/test-f2b-collect.py
       - name: fail2ban web jails (config accepted, filters match only attacks, admin ignoreip kept, 8-day history)

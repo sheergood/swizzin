@@ -129,6 +129,8 @@ else
     [[ $major == true ]] && run+=(--major)
 fi
 run+=("${byarg[@]}")
+# a job stopped or timed out half way gets SIGTERM and puts the previous version back before it ends:
+# TimeoutStopSec leaves it the time for that before systemd sends SIGKILL
 systemd-run --unit="swizzin-upgrade-${app}" --description="swizzin panel: ${action} ${app}" --collect --quiet \
-    -p TimeoutStartSec=3600 -p Type=oneshot --no-block "${run[@]}"
+    -p TimeoutStartSec=3600 -p TimeoutStopSec=900 -p Type=oneshot --no-block "${run[@]}"
 echo started
