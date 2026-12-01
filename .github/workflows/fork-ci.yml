@@ -125,6 +125,7 @@ jobs:
           pip install -q pyflakes 2> /dev/null || true
           python3 -m pyflakes scripts/panel-upgrade-lib scripts/panel-updates-check .github/scripts/test-upgrade-lib.py || exit 1
           sudo python3 .github/scripts/test-upgrade-lib.py
+          sudo python3 .github/scripts/test-panel-updates.py     # version commands run as the program's owner
       - name: panel-upgrade-run end to end (upgrade, rollback, undone rollback, hold, broken upgrade restores, apt no-op) - keep last
         run: |
           shellcheck -S warning -x .github/scripts/test-upgrade-run.sh
