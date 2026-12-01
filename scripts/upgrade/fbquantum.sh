@@ -2,7 +2,7 @@
 # box upgrade fbquantum — newest stable FileBrowser Quantum, rolled back automatically if it fails to start.
 # Also moves older installs to the current setup (config version in config.yaml): private unix socket
 # that only nginx can open, own login page like the original File Browser, and no way for it to log you
-# out of the dashboard.
+# out of the dashboard. box update runs this too when the setup is older (scripts/update/fbquantum.sh).
 
 #shellcheck source=sources/functions/utils
 . /etc/swizzin/sources/functions/utils
@@ -18,6 +18,9 @@ username="$(_get_master_username)"
 confdir="/home/${username}/.config/fbquantum"
 config="${confdir}/config.yaml"
 db="${confdir}/fbquantum.db"
+unit="/etc/systemd/system/fbquantum.service"
+ngxconf="/etc/nginx/apps/fbquantum.conf"
+ngxsnippet="/etc/nginx/snippets/fbquantum-proxy.conf"
 current="$(fbquantum_installed_version)"
 
 cfgver="$(fbquantum_config_version "$config")"
@@ -36,22 +39,43 @@ elif [[ $latest == "$current" && $migrate == false ]]; then
     exit 0
 fi
 
-# copies to roll back to: database (a new version may migrate it), config, service, nginx
-cp -p "$db" "${db}.pre-upgrade" 2> /dev/null || true
-cp -p "$config" "${config}.pre-upgrade" 2> /dev/null || true
-cp -p /etc/systemd/system/fbquantum.service /tmp/fbquantum.service.pre-upgrade 2> /dev/null || true
-cp -p /etc/nginx/apps/fbquantum.conf /tmp/fbquantum.nginx.pre-upgrade 2> /dev/null || true
-cp -p /etc/nginx/snippets/fbquantum-proxy.conf /tmp/fbquantum.snippet.pre-upgrade 2> /dev/null || true
+# Copies to roll back to go in a private directory made for this run (root only, removed on exit), so
+# nothing another user put in /tmp, and nothing left over from an earlier run, can be restored.
+backup="$(mktemp -d -t fbquantum-upgrade.XXXXXXXX)" || { echo_error "Couldn't make a directory for the rollback copies; nothing was changed"; exit 1; }
+trap 'rm -rf "$backup"' EXIT
 
+fetched=false
 if [[ -n $latest && $latest != "$current" ]]; then
     echo_progress_start "Upgrading FileBrowser Quantum ${current:-?} -> ${latest}"
-    tag="$(fbquantum_fetch)" || exit 1
+    tag="$(fbquantum_fetch)" || exit 1    # nothing changed yet; the old version keeps running
+    fetched=true
     echo_progress_done "Downloaded ${tag}"
 fi
 
+# The database is only copied while Quantum is stopped, together with its -wal/-shm files (recent
+# changes live in the -wal until Quantum folds them into the main file).
+systemctl stop fbquantum
+saved=()
+for f in "$db" "${db}-wal" "${db}-shm" "$config" "$unit" "$ngxconf" "$ngxsnippet"; do
+    [[ -f $f ]] || continue
+    if ! cp -p "$f" "${backup}/$(basename "$f")"; then
+        echo_error "Couldn't copy ${f} for the rollback; nothing was changed"
+        [[ $fetched == true && -f ${FBQ_BIN}.bak ]] && mv -f "${FBQ_BIN}.bak" "$FBQ_BIN"
+        systemctl start fbquantum
+        exit 1
+    fi
+    saved+=("$f")
+done
+rm -f "${db}.pre-upgrade" "${config}.pre-upgrade"    # rollback copies of earlier versions of this script
+
+was_saved() {
+    local s
+    for s in "${saved[@]}"; do [[ $s == "$1" ]] && return 0; done
+    return 1
+}
+
 if [[ $migrate == true ]]; then
     echo_progress_start "Updating the FileBrowser Quantum setup"
-    systemctl stop fbquantum
     if [[ $cfgver -lt 4 ]]; then
         # Accounts from earlier setups (single sign-on, Nov 27 2026) can't sign in with a password, so
         # Quantum starts with a fresh database. Your files are untouched; the old one is kept next to it.
@@ -67,7 +91,7 @@ if [[ $migrate == true ]]; then
     echo_progress_done
 fi
 
-systemctl restart fbquantum
+systemctl start fbquantum
 if fbquantum_healthy && nginx -t > /dev/null 2>&1; then
     systemctl reload nginx    # also gives nginx's workers a new socket group
     rm -f "${FBQ_BIN}.bak"
@@ -75,16 +99,19 @@ if fbquantum_healthy && nginx -t > /dev/null 2>&1; then
 else
     echo_warn "The new setup did not start; restoring the previous one"
     systemctl stop fbquantum
-    [[ -f ${FBQ_BIN}.bak ]] && mv -f "${FBQ_BIN}.bak" "$FBQ_BIN"
-    [[ -f ${db}.pre-upgrade ]] && cp -p "${db}.pre-upgrade" "$db"
-    if [[ $migrate == true ]]; then
+    [[ $fetched == true && -f ${FBQ_BIN}.bak ]] && mv -f "${FBQ_BIN}.bak" "$FBQ_BIN"
+    if [[ $migrate == true && $cfgver -lt 4 ]]; then
         for f in "${db}.before-v4" "${db}.before-v4-wal" "${db}.before-v4-shm"; do [[ -f $f ]] && mv -f "$f" "${f/fbquantum.db.before-v4/fbquantum.db}"; done
-        [[ -f ${config}.pre-upgrade ]] && cp -p "${config}.pre-upgrade" "$config"
-        [[ -f /tmp/fbquantum.service.pre-upgrade ]] && cp -p /tmp/fbquantum.service.pre-upgrade /etc/systemd/system/fbquantum.service
-        [[ -f /tmp/fbquantum.nginx.pre-upgrade ]] && cp -p /tmp/fbquantum.nginx.pre-upgrade /etc/nginx/apps/fbquantum.conf
-        [[ -f /tmp/fbquantum.snippet.pre-upgrade ]] && cp -p /tmp/fbquantum.snippet.pre-upgrade /etc/nginx/snippets/fbquantum-proxy.conf
-        systemctl daemon-reload
     fi
+    # the database exactly as it was: a -wal/-shm the new version left behind must not be replayed
+    # onto the old file
+    for f in "$db" "${db}-wal" "${db}-shm"; do
+        if was_saved "$f"; then cp -p "${backup}/$(basename "$f")" "$f"; else rm -f "$f"; fi
+    done
+    for f in "$config" "$unit" "$ngxconf" "$ngxsnippet"; do
+        was_saved "$f" && cp -p "${backup}/$(basename "$f")" "$f"
+    done
+    systemctl daemon-reload
     systemctl start fbquantum
     nginx -t > /dev/null 2>&1 && systemctl reload nginx
     echo_error "Upgrade failed and was rolled back; see: journalctl -u fbquantum"
