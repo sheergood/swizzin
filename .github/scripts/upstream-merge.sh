@@ -17,12 +17,37 @@
 #   status   up-to-date | quarantined | merged | review | conflict | workflow-changes | bad-approve
 #   sha      the commit to test/promote (fork side), upstream (the upstream commit merged),
 #   count, base_sha, waiting, waiting_until, commits, files, reasons (markdown)
+#
+# `upstream-merge.sh promote` (the workflow's promote job, once CI passed on $SHA): tags $BASE_SHA
+# pre-sync-<date>-<upstream>, moves every branch in $TARGETS to $SHA in ONE atomic push, then tags
+# sync-<date>-<upstream>. The push is a plain one, so it only fast-forwards (never forced), and
+# atomic, so if any branch moved since the merge none of them is moved: master and custom can never
+# end up at different versions. Exits 1 when the push is refused.
+#   env: SHA BASE_SHA UP TARGETS TEST_BRANCH
 set -euo pipefail
 
 out() { # out name value  (value may be multi-line)
     local d="EOF_$RANDOM$RANDOM"
     { echo "$1<<$d"; echo "$2"; echo "$d"; } >> "${GITHUB_OUTPUT:-/dev/stdout}"
 }
+
+if [[ ${1:-} == promote ]]; then
+    # the tested commit, even if the scratch branch was pushed to since
+    git fetch --quiet --no-tags origin "$TEST_BRANCH" || true
+    git cat-file -e "${SHA}^{commit}" 2> /dev/null || git fetch --quiet --no-tags origin "$SHA"
+    stamp="$(date -u +%Y%m%d)-${UP:0:7}"
+    # the version servers ran before this update: `SWIZ_GIT_REF=tags/pre-sync-... box update`
+    git push --quiet origin "$BASE_SHA:refs/tags/pre-sync-$stamp" || echo "::warning::tag pre-sync-$stamp exists"
+    refs=()
+    for b in $TARGETS; do refs+=("$SHA:refs/heads/$b"); done
+    if ! git push --atomic origin "${refs[@]}"; then
+        echo "::error::Not moved to ${SHA:0:7}: one of ${TARGETS// /, } changed since the merge (refused above), so none of them was moved"
+        exit 1
+    fi
+    for b in $TARGETS; do echo "::notice::$b -> ${SHA:0:7}"; done
+    git push --quiet origin "$SHA:refs/tags/sync-$stamp" || echo "::warning::tag sync-$stamp exists"
+    exit 0
+fi
 
 QUARANTINE_DAYS=7
 REVIEW_ALL=false

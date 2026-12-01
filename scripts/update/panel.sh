@@ -55,6 +55,9 @@ if [[ -f /install/.panel.lock ]]; then
     (panel_sudoers) || echo_warn "Couldn't update the panel's sudo rules; kept the current ones"
 
     # Optional panel extras run in subshells: a failure here only warns, it never aborts box update.
+    # Extras already installed get swizzin's current unit files (enabled/disabled left as it is);
+    # missing ones are set up below.
+    (panel_extras_refresh) || echo_warn "Couldn't refresh the panel's background jobs; they keep their previous settings"
     if [[ ! -f /etc/systemd/system/swizzin-smart.timer ]]; then
         echo_progress_start "Adding SMART collector for the panel"
         (panel_smart_setup) || echo_warn "SMART collector setup failed; drive health will be unavailable"

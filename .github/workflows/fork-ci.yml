@@ -39,7 +39,7 @@ jobs:
         run: python3 -m py_compile scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect
       - name: update check (all sources faked)
         run: python3 .github/scripts/test-panel-updates.py && python3 .github/scripts/test-f2b-collect.py
-      - name: fail2ban web jails (config accepted, filters match only attacks)
+      - name: fail2ban web jails (config accepted, filters match only attacks, admin ignoreip kept, 8-day history)
         run: |
           sudo apt-get update -q > /dev/null && sudo apt-get install -y -q fail2ban > /dev/null
           shellcheck -S warning -x .github/scripts/test-fail2ban.sh
@@ -50,7 +50,7 @@ jobs:
           sudo systemctl stop nginx || true
           shellcheck -S warning -x sources/functions/servarr_hosts scripts/update/servarr-hosts.sh .github/scripts/test-servarr-hosts.sh
           sudo bash .github/scripts/test-servarr-hosts.sh
-      - name: bare-IP rule (domains and loopback served, bare IPv4/IPv6 closed, opt-out works)
+      - name: bare-IP rule (no domain -> all served; domain -> public IPv4/IPv6 closed, LAN served; opt-out works)
         run: |
           shellcheck -S warning -x sources/functions/bare_ip scripts/update/nginx-bare-ip.sh .github/scripts/test-bare-ip.sh
           sudo bash .github/scripts/test-bare-ip.sh
@@ -119,6 +119,10 @@ jobs:
         run: |
           shellcheck -S warning -x scripts/panel-smart-collect .github/scripts/test-smart-collect.sh
           sudo bash .github/scripts/test-smart-collect.sh
+      - name: panel rollback (code and Python packages back, failed commit remembered)
+        run: |
+          shellcheck -S warning -x .github/scripts/test-panel-rollback.sh
+          bash .github/scripts/test-panel-rollback.sh
       - name: rollback copies, history, holds and *arr updates (as root, with the symlink tricks a user could try)
         run: |
           pip install -q pyflakes 2> /dev/null || true

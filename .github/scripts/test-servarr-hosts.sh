@@ -88,4 +88,62 @@ for v in none empty selfclose own; do
     fi
 done
 echo "ok: config.xml"
+
+# servarr_hosts_apply on whole installs (fake locks, units and app folders; systemd, nginx and the
+# app's /ping stubbed): Allowed Hosts only while the app listens on loopback, and swizzin's list taken
+# out again where it listens on more (BindAddress * / a LAN IP / none, Servarr's default being *)
+SERVARR_LOCKS=$t/install SERVARR_NGINX_APPS=$t/apps SERVARR_UNITS=$t/units
+mkdir -p "$SERVARR_LOCKS" "$SERVARR_NGINX_APPS" "$SERVARR_UNITS"
+echo_info() { :; }
+echo_warn() { echo "WARN $*"; }
+echo_log_only() { :; }
+nginx() { return 0; }
+sleep() { :; }
+calls=$t/calls
+systemctl() { echo "systemctl $*" >> "$calls"; }  # every app running
+servarr_ping() { echo 200; }
+app_cfg() { # app bind(- = none) allowedhosts(- = none)
+    mkdir -p "$t/data/$1"
+    touch "$SERVARR_LOCKS/.$1.lock"
+    printf '[Service]\nExecStart=/opt/x/x -nobrowser -data=%s\n' "$t/data/$1" > "$SERVARR_UNITS/$1.service"
+    {
+        echo "<Config>"
+        echo "  <Port>8989</Port>"
+        [[ $2 != - ]] && echo "  <BindAddress>$2</BindAddress>"
+        [[ $3 != - ]] && echo "  <AllowedHosts>$3</AllowedHosts>"
+        echo "  <UrlBase>$1</UrlBase>"
+        echo "</Config>"
+    } > "$t/data/$1/config.xml"
+}
+allowed() { # app -> its Allowed Hosts ("" when none); fails unless config.xml is valid XML
+    python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); print(','.join(e.text or '' for e in r.iter('AllowedHosts')))" "$t/data/$1/config.xml"
+}
+expect_allowed() { # app want
+    local got
+    got=$(allowed "$1") || { echo "::error::$1 config.xml isn't valid XML"; cat "$t/data/$1/config.xml"; exit 1; }
+    [[ $got == "$2" ]] || { echo "::error::$1 Allowed Hosts is '$got', expected '$2'"; cat "$t/data/$1/config.xml"; exit 1; }
+    echo "ok: $1 Allowed Hosts '$got'"
+}
+app_cfg sonarr 127.0.0.1 -
+app_cfg radarr '*' localhost,127.0.0.1             # applied by an earlier swizzin, app reached on the LAN
+app_cfg prowlarr 192.168.1.5 -
+app_cfg lidarr - localhost,127.0.0.1               # Lidarr's old install template, no BindAddress
+servarr_hosts_apply
+expect_allowed sonarr localhost,127.0.0.1
+expect_allowed radarr ""
+expect_allowed prowlarr ""
+expect_allowed lidarr ""
+grep -q "systemctl start radarr" "$calls" || { echo "::error::radarr wasn't restarted after the change"; exit 1; }
+: > "$calls"
+servarr_hosts_apply
+[[ ! -s $calls ]] || { echo "::error::second run restarted apps: $(cat "$calls")"; exit 1; }
+app_cfg sonarr '::1' -
+app_cfg radarr '*' media.example.com               # the admin's own list stays, whatever the bind
+app_cfg prowlarr localhost ''
+app_cfg lidarr 0.0.0.0 'localhost,127.0.0.1,media.example.com'
+servarr_hosts_apply
+expect_allowed sonarr localhost,127.0.0.1
+expect_allowed radarr media.example.com
+expect_allowed prowlarr localhost,127.0.0.1
+expect_allowed lidarr localhost,127.0.0.1,media.example.com
 echo "servarr Allowed Hosts ok"
