@@ -5,6 +5,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
+import shutil
 import stat
 import sys
 import tempfile
@@ -204,6 +206,83 @@ class UpdatesCheck(unittest.TestCase):
         self.assertEqual(puc.first_version("File Browser v2.27.0/abc"), "2.27.0")
         self.assertGreater(puc.vtuple("5.0.10"), puc.vtuple("5.0.4"))
         self.assertGreater(puc.vtuple("1.50.0"), puc.vtuple("1.48.0"))
+
+    def test_installed_reads_the_local_version_only(self):
+        self.f.runs["autobrrctl version"] = (0, "Version: v1.51.0\n")
+        out = os.path.join(self.tmp.name, "out")
+        with open(out, "w") as fh:
+            saved, sys.stdout = sys.stdout, fh
+            try:
+                self.assertEqual(puc.main(["--installed", "autobrr"]), 0)
+            finally:
+                sys.stdout = saved
+        with open(out) as fh:
+            self.assertEqual(fh.read().strip(), "1.51.0")
+        self.assertEqual(puc.main(["--installed", "plex"]), 1)       # dpkg-query answers nothing here
+        self.assertFalse(os.path.exists(puc.OUT))                      # no check, nothing written
+
+
+class RunsAsOwner(unittest.TestCase):
+    """A version command never runs as root a program that a user can change (as root: sudo python3 ...)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="swz-upd-own-")
+        os.chmod(self.tmp, 0o755)
+        self.me = pwd.getpwuid(os.geteuid()).pw_name
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def prog(self, name, uid=None, mode=0o755, folder=None):
+        d = os.path.join(self.tmp, folder) if folder else self.tmp
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\nid -u\n")
+        os.chmod(path, mode)
+        if uid is not None:
+            os.chown(path, uid, -1)
+        return path
+
+    def test_a_program_its_user_can_change_runs_as_that_user(self):
+        if os.geteuid() == 0:
+            path = self.prog("filebrowser", uid=65534)      # like /home/<master>/bin/filebrowser
+            self.assertEqual(puc.owner_argv([path, "version"]), ["runuser", "-u", "nobody", "--", path, "version"])
+        else:
+            path = self.prog("filebrowser")
+            self.assertEqual(puc.owner_argv([path, "version"]), ["runuser", "-u", self.me, "--", path, "version"])
+
+    def test_a_program_anyone_can_change_runs_as_nobody(self):
+        path = self.prog("navidrome", mode=0o777)
+        self.assertEqual(puc.owner_argv([path])[:4], ["runuser", "-u", "nobody", "--"])
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    def test_root_program_in_a_users_folder_runs_as_that_user(self):
+        path = self.prog("navidrome", folder="navidrome")      # like /opt/navidrome, chowned by its installer
+        os.chown(os.path.dirname(path), 65534, -1)
+        self.assertEqual(puc.owner_argv([path, "--version"]), ["runuser", "-u", "nobody", "--", path, "--version"])
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    def test_root_only_program_runs_as_root(self):
+        path = self.prog("autobrrctl")
+        self.assertEqual(puc.owner_argv([path, "version"]), [path, "version"])
+        self.assertEqual(puc.owner_argv(["sh", "-c", "true"])[0], os.path.realpath(shutil.which("sh")))
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    def test_symlink_is_followed_and_two_users_mean_nobody(self):
+        path = self.prog("real", uid=2, folder="u1")
+        os.chown(os.path.dirname(path), 1, -1)
+        link = os.path.join(self.tmp, "link")
+        os.symlink(path, link)
+        self.assertEqual(puc.owner_argv([link]), ["runuser", "-u", "nobody", "--", path])
+
+    @unittest.skipUnless(os.geteuid() == 0 and shutil.which("runuser"), "needs root and runuser")
+    def test_it_really_runs_as_the_owner(self):
+        path = self.prog("navidrome", uid=65534)
+        rc, out = puc.run([path, "--version"])
+        self.assertEqual((rc, out.strip()), (0, "65534"))
+        rc, out = puc.run([self.prog("rootprog")])
+        self.assertEqual((rc, out.strip()), (0, "0"))
 
 
 if __name__ == "__main__":

@@ -1,10 +1,15 @@
 #!/bin/bash
 # CI: scripts/panel-upgrade-run end to end, with systemctl/dpkg-query/apt-get and the app's upgrade
-# script faked (the update check is faked too: it reports autobrr's version from its program file).
-#   - a good upgrade keeps the new program and data, keeps a rollback copy, and is in the history
+# script faked (the update check is faked too: it reports autobrr's version from its program file; the
+# job itself reads the version from autobrrctl through panel-updates-check --installed).
+#   - a good upgrade keeps the new program and data, keeps a rollback copy, and is in the history with
+#     the version it installed even when the update check after it fails; the job holds its lock
+#   - an upgrade script that installs nothing is reported as unchanged and keeps the Roll back copy
 #   - Roll back puts back the old program AND its old database, holds the app, and the hold is honoured
 #   - a rollback whose app doesn't come up is undone (the newer version runs again, the copy stays)
 #   - an upgrade whose app doesn't come back puts back program and data, and keeps no rollback copy
+#   - without free space for a copy of the data nothing is upgraded, and the reason says so
+#   - hold / release through panel-upgrade say when they fail
 #   - an apt "upgrade" that leaves the same version installed is reported as unchanged, not as done
 #   - the app is never left stopped
 # Run as root on a throwaway machine (it shadows systemctl/dpkg-query/apt-get in /usr/sbin while it
@@ -27,7 +32,7 @@ trap cleanup EXIT
 libdir=$(mktemp -d)
 chmod 700 "$libdir"
 install -m 755 "$repo/scripts/panel-upgrade-lib" "$libdir/panel-upgrade-lib"
-export SWZ_UPG_LIB="$libdir/panel-upgrade-lib" SWZ_SETTLE=1
+export SWZ_UPG_LIB="$libdir/panel-upgrade-lib" SWZ_SETTLE=1 SWZ_UPG_CHECK="$repo/scripts/panel-updates-check"
 fake=$(mktemp -d)
 mkdir -p "$fake/upgrade"
 [[ -e /usr/local/bin/swizzin ]] || ln -s "$fake" /usr/local/bin/swizzin
@@ -53,6 +58,7 @@ case "\$1" in
     stop) rm -f "\$U/\$2" ;;
     start)
         if [[ \$2 == swizzin-updates.service ]]; then
+            [[ -f \$U/checkfails ]] && exit 0
             v=1.0; grep -q new /usr/bin/autobrr && v=1.1
             printf '{"checked": %s, "apps": {"autobrr": {"installed": "%s"}}}' "\$(date +%s)" "\$v" > /var/lib/swizzin/updates.json
             exit 0
@@ -68,7 +74,9 @@ printf '#!/bin/bash\necho "apt-get $*"\nexit 0\n' > /usr/sbin/apt-get
 chmod +x /usr/sbin/systemctl /usr/sbin/dpkg-query /usr/sbin/apt-get
 cat > "$fake/upgrade/autobrr.sh" << EOF
 #!/bin/bash
-echo new > /usr/bin/autobrr; echo new > /usr/bin/autobrrctl
+[[ -f $u/noop ]] && exit 0
+flock -n $U/.job-autobrr.lock true && touch $u/unlocked
+echo new > /usr/bin/autobrr; printf '#!/bin/sh\necho "Version: 1.1"\n' > /usr/bin/autobrrctl
 echo migrated-schema > $cfg/autobrr.db
 chown ${master}: $cfg/autobrr.db
 systemctl try-restart autobrr@${master}
@@ -78,12 +86,13 @@ mkdir -p /install
 touch /install/.autobrr.lock
 reset() {
     echo old > /usr/bin/autobrr
-    echo old > /usr/bin/autobrrctl
+    printf '#!/bin/sh\necho "Version: 1.0"\n' > /usr/bin/autobrrctl
+    chmod 755 /usr/bin/autobrrctl
     echo old-schema > "$cfg/autobrr.db"
     echo wal > "$cfg/autobrr.db-wal"
     chown "${master}:" "$cfg/autobrr.db" "$cfg/autobrr.db-wal"
     touch "$u/autobrr@${master}"
-    rm -f "$u/broken" "$u/brokenold"
+    rm -f "$u/broken" "$u/brokenold" "$u/checkfails" "$u/noop" "$u/unlocked"
     rm -rf "$U/snap/autobrr" "$U/holds.json"
     systemctl start swizzin-updates.service
 }
@@ -93,8 +102,12 @@ last() { python3 -c "import json,sys; e=json.load(open(sys.argv[1]))['entries'][
 fail() { echo "::error::$*"; tail -n 30 "$U"/*.log || true; exit 1; }
 
 reset
+touch "$u/checkfails" # the update check after it fails, so its answer stays 1.0
 bash "$repo/scripts/panel-upgrade-run" autobrr --by "$master"
+grep -q '"installed": "1.0"' /var/lib/swizzin/updates.json || fail "test broken: the update check ran"
+rm -f "$u/checkfails"
 [[ $(state autobrr) == "done" ]] || fail "good upgrade not reported done"
+[[ ! -f $u/unlocked ]] || fail "the job didn't hold its lock while upgrading"
 [[ $(cat /usr/bin/autobrr) == new && $(cat "$cfg/autobrr.db") == migrated-schema ]] || fail "good upgrade didn't keep the new program/data"
 [[ -f $u/autobrr@${master} ]] || fail "autobrr left stopped after a good upgrade"
 [[ ! -e /usr/bin/autobrr.panel-prev ]] || fail "old-style backup left behind"
@@ -102,6 +115,16 @@ bash "$repo/scripts/panel-upgrade-run" autobrr --by "$master"
 grep -q '"autobrr"' "$U/rollback.json" || fail "no rollback copy offered after a good upgrade"
 [[ $(stat -c %a "$U/snap") == 700 ]] || fail "copies readable by others"
 echo "ok: good upgrade, in the history, rollback copy kept"
+
+touch "$u/noop"
+bash "$repo/scripts/panel-upgrade-run" autobrr --by "$master"
+rm -f "$u/noop"
+[[ $(state autobrr) == failed ]] || fail "an upgrade that installed nothing was reported $(state autobrr)"
+[[ $(last) == "upgrade unchanged 1.1 None" ]] || fail "history says '$(last)'"
+[[ $(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['autobrr']['previous'])" "$U/rollback.json") == 1.0 ]] ||
+    fail "the Roll back copy was replaced by one of the same version"
+[[ ! -e $U/snap/autobrr/new ]] || fail "the unused copy was left behind"
+echo "ok: an upgrade that installs nothing is unchanged and keeps the Roll back copy"
 
 touch "$u/brokenold"
 bash "$repo/scripts/panel-upgrade-run" --rollback autobrr --by "$master"
@@ -138,6 +161,26 @@ bash "$repo/scripts/panel-upgrade-run" autobrr
 [[ $(last) == "upgrade restored 1.0 None" ]] || fail "history says '$(last)'"
 ! grep -q '"autobrr"' "$U/rollback.json" || fail "rollback offered after a failed upgrade"
 echo "ok: broken upgrade restores program and data"
+
+reset
+SWZ_SPACE_MARGIN=$((1 << 50)) bash "$repo/scripts/panel-upgrade-run" autobrr
+[[ $(state autobrr) == failed ]] || fail "an upgrade without room for a copy was reported $(state autobrr)"
+grep -q "not enough free space" "$U/autobrr.json" || fail "the reason isn't the free space: $(cat "$U/autobrr.json")"
+[[ $(cat /usr/bin/autobrr) == old && $(cat "$cfg/autobrr.db") == old-schema ]] || fail "upgraded without a copy of its data"
+[[ -f $u/autobrr@${master} ]] || fail "autobrr left stopped"
+[[ $(last) == "upgrade failed 1.0 None" ]] || fail "history says '$(last)'"
+[[ ! -e $U/snap/autobrr/new ]] || fail "a half copy was left behind"
+echo "ok: without room for a copy of the data nothing is upgraded"
+
+out=$(bash "$repo/scripts/panel-upgrade" release autobrr) || fail "releasing an app that isn't held failed"
+[[ $out == released ]] || fail "release said '$out'"
+rc=0
+err=$(SWZ_UPG_DIR=/dev/null/x bash "$repo/scripts/panel-upgrade" hold autobrr 2>&1 > /dev/null) || rc=$?
+[[ $rc -eq 1 && $err == *"couldn't hold autobrr"* ]] || fail "a failed hold exited $rc: $err"
+rc=0
+out=$(SWZ_UPG_DIR=/dev/null/x bash "$repo/scripts/panel-upgrade" release autobrr 2> /dev/null) || rc=$?
+[[ $rc -eq 1 && $out != released ]] || fail "a failed release exited $rc and said '$out'"
+echo "ok: hold and release say when they fail"
 
 touch /install/.plex.lock "$u/plexmediaserver"
 bash "$repo/scripts/panel-upgrade-run" plex

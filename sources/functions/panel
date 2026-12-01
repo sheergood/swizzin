@@ -11,12 +11,17 @@ function panel_git() {
     sudo -u swizzin git -C /opt/swizzin "$@"
 }
 
-# Install smartmontools and a root timer that feeds SMART data to the glass dashboard.
-function panel_smart_setup() {
-    apt_install smartmontools
-    mkdir -p /var/lib/swizzin/smart
+# Where the panel extras' unit files live (CI points it elsewhere).
+PANEL_UNIT_DIR=${PANEL_UNIT_DIR:-/etc/systemd/system}
+# The panel extras: swizzin-<name>.service (a oneshot collector) run by swizzin-<name>.timer.
+PANEL_EXTRAS=(smart disk sensors f2b host updates)
 
-    cat > /etc/systemd/system/swizzin-smart.service << 'EOSVC'
+# Prints the unit file of panel extra $1 ($2 = service or timer). Setup and box update both write
+# exactly this, so a change here reaches every server that has the extra on its next box update.
+function panel_extra_unit() {
+    case $1.$2 in
+        smart.service)
+            cat << 'EOUNIT'
 [Unit]
 Description=swizzin panel SMART collector
 Documentation=https://github.com/sheergood/swizzin
@@ -25,10 +30,13 @@ Documentation=https://github.com/sheergood/swizzin
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
+# a hung smartctl must not stop every later SMART update
+TimeoutStartSec=20min
 ExecStart=/bin/bash /etc/swizzin/scripts/panel-smart-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-smart.timer << 'EOTMR'
+EOUNIT
+            ;;
+        smart.timer)
+            cat << 'EOUNIT'
 [Unit]
 Description=Refresh SMART data for the swizzin panel every 10 minutes
 
@@ -39,17 +47,66 @@ RandomizedDelaySec=30s
 
 [Install]
 WantedBy=timers.target
-EOTMR
+EOUNIT
+            ;;
+        disk.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel disk history and usage scan
+Documentation=https://github.com/sheergood/swizzin
 
-    systemctl daemon-reload
-    systemctl enable -q --now swizzin-smart.timer >> ${log} 2>&1
-    systemctl start swizzin-smart.service >> ${log} 2>&1 || true
-}
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-disk-collect
+EOUNIT
+            ;;
+        disk.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Disk history and usage for the swizzin panel, every 3 hours
 
-# Root timer that snapshots fail2ban jail status and recent bans for the dashboard's Security card.
-function panel_f2b_setup() {
-    mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-f2b.service << 'EOSVC'
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=3h
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        sensors.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel temperature history
+Documentation=https://github.com/sheergood/swizzin
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=90
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect
+EOUNIT
+            ;;
+        sensors.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Temperatures for the swizzin panel, every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        f2b.service)
+            cat << 'EOUNIT'
 [Unit]
 Description=swizzin panel fail2ban snapshot
 Documentation=https://github.com/sheergood/swizzin
@@ -59,9 +116,10 @@ After=fail2ban.service
 Type=oneshot
 Nice=10
 ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-f2b-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-f2b.timer << 'EOTMR'
+EOUNIT
+            ;;
+        f2b.timer)
+            cat << 'EOUNIT'
 [Unit]
 Description=Refresh fail2ban data for the swizzin panel every 2 minutes
 
@@ -71,7 +129,119 @@ OnUnitActiveSec=2min
 
 [Install]
 WantedBy=timers.target
-EOTMR
+EOUNIT
+            ;;
+        host.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel host info snapshot
+Documentation=https://github.com/sheergood/swizzin
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-host-collect
+EOUNIT
+            ;;
+        host.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Refresh host info for the swizzin panel hourly
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        updates.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel app update check
+Documentation=https://github.com/sheergood/swizzin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+TimeoutStartSec=300
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-updates-check
+EOUNIT
+            ;;
+        updates.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Check for app updates for the swizzin panel every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Writes text $2 to file $1 unless it already holds exactly that. 0 = written.
+function _panel_write_if_changed() {
+    [[ -f $1 && $(cat "$1") == "$2" ]] && return 1
+    printf '%s\n' "$2" > "$1"
+}
+
+# Writes both unit files of panel extra $1. 0 = one of them changed.
+function panel_extra_write_units() {
+    local kind rc=1
+    for kind in service timer; do
+        _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$1.$kind" "$(panel_extra_unit "$1" "$kind")" && rc=0
+    done
+    return $rc
+}
+
+# box update: the extras that are installed get swizzin's current unit files when they differ. Only the
+# unit files: no packages, no first scans, and a timer's enabled/disabled state stays as the admin left
+# it (a running timer is restarted so a new schedule applies; a stopped one stays stopped).
+function panel_extras_refresh() {
+    local name updated=() timers=()
+    for name in "${PANEL_EXTRAS[@]}"; do
+        [[ -f $PANEL_UNIT_DIR/swizzin-$name.timer ]] || continue
+        _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$name.service" "$(panel_extra_unit "$name" service)" && updated+=("$name")
+        if _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$name.timer" "$(panel_extra_unit "$name" timer)"; then
+            timers+=("$name")
+            [[ " ${updated[*]} " == *" $name "* ]] || updated+=("$name")
+        fi
+    done
+    ((${#updated[@]})) || return 0
+    systemctl daemon-reload
+    for name in "${timers[@]}"; do
+        systemctl try-restart "swizzin-$name.timer" > /dev/null 2>&1 || true
+    done
+    echo_info "Updated the panel's background jobs: ${updated[*]}"
+}
+
+# Install smartmontools and a root timer that feeds SMART data to the glass dashboard.
+function panel_smart_setup() {
+    apt_install smartmontools
+    mkdir -p /var/lib/swizzin/smart
+
+    panel_extra_write_units smart || true
+
+    systemctl daemon-reload
+    systemctl enable -q --now swizzin-smart.timer >> ${log} 2>&1
+    systemctl start swizzin-smart.service >> ${log} 2>&1 || true
+}
+
+# Root timer that snapshots fail2ban jail status and recent bans for the dashboard's Security card.
+function panel_f2b_setup() {
+    mkdir -p /var/lib/swizzin
+    panel_extra_write_units f2b || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-f2b.timer >> ${log} 2>&1
@@ -89,31 +259,7 @@ function panel_f2b_remove() {
 # du runs at the lowest CPU and disk priority so torrents and streams don't notice it.
 function panel_disk_setup() {
     mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-disk.service << 'EOSVC'
-[Unit]
-Description=swizzin panel disk history and usage scan
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=oneshot
-Nice=19
-IOSchedulingClass=idle
-TimeoutStartSec=1h
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-disk-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-disk.timer << 'EOTMR'
-[Unit]
-Description=Disk history and usage for the swizzin panel, every 3 hours
-
-[Timer]
-OnBootSec=15min
-OnUnitActiveSec=3h
-RandomizedDelaySec=10min
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units disk || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-disk.timer >> ${log} 2>&1
@@ -137,31 +283,7 @@ function panel_disk_remove() {
 # can leave the server without temperature history.
 function panel_sensors_setup() {
     mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-sensors.service << 'EOSVC'
-[Unit]
-Description=swizzin panel temperature history
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=oneshot
-Nice=19
-IOSchedulingClass=idle
-TimeoutStartSec=90
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-sensors.timer << 'EOTMR'
-[Unit]
-Description=Temperatures for the swizzin panel, every 2 minutes
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=2min
-AccuracySec=10s
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units sensors || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-sensors.timer >> ${log} 2>&1
@@ -212,28 +334,7 @@ function panel_sensors_remove() {
 function panel_host_setup() {
     mkdir -p /var/lib/swizzin
     command -v dmidecode > /dev/null 2>&1 || apt_install dmidecode
-    cat > /etc/systemd/system/swizzin-host.service << 'EOSVC'
-[Unit]
-Description=swizzin panel host info snapshot
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=oneshot
-Nice=10
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-host-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-host.timer << 'EOTMR'
-[Unit]
-Description=Refresh host info for the swizzin panel hourly
-
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=1h
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units host || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-host.timer >> ${log} 2>&1
@@ -252,33 +353,7 @@ function panel_host_remove() {
 # started from the panel go through panel-upgrade (see panel_sudoers). Checking installs nothing.
 function panel_updates_setup() {
     mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-updates.service << 'EOSVC'
-[Unit]
-Description=swizzin panel app update check
-Documentation=https://github.com/sheergood/swizzin
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-Nice=10
-TimeoutStartSec=300
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-updates-check
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-updates.timer << 'EOTMR'
-[Unit]
-Description=Check for app updates for the swizzin panel every 6 hours
-
-[Timer]
-OnBootSec=10min
-OnUnitActiveSec=6h
-RandomizedDelaySec=10min
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units updates || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-updates.timer >> ${log} 2>&1
@@ -302,21 +377,50 @@ function panel_updates_remove() {
 #                       password never counts)
 #   swizzin-filebrowser 8 wrong passwords in 10 min at Filebrowser's or FileBrowser Quantum's own
 #                       login page (they don't use nginx's login; seen in nginx's access log)
-#   swizzin-scan        2 requests in 1 h for well-known attack paths (wp-login.php, .env, .git/,
-#                       phpMyAdmin, ...) that got an error answer
+#   swizzin-scan        2 requests in 1 h for well-known attack paths at the root of the site
+#                       (/wp-login.php, /.env, /.git/, /phpmyadmin, /cgi-bin/, ...) that got an error
+#                       answer. Only the start of the path counts, never deeper folders or the query,
+#                       so a user's own files named .env or .git (Filebrowser, Nextcloud) never count.
 # Bans start at 1 h (1 day for scanners) and double for repeat offenders, up to 1 day.
-# Loopback is never banned. Add your own addresses in
+# Loopback and every address in your own fail2ban ignoreip ([DEFAULT] in jail.local) are never banned.
+# Addresses only for these jails go in
 # /etc/fail2ban/jail.d/swizzin-web.local:   [DEFAULT]  /  swizzin_ignoreip = 203.0.113.7
+# fail2ban keeps 8 days of ban history (fail2ban.d/swizzin-panel.conf, dbpurgeage) so the Security
+# card's "bans in 7 days" covers 7 days; your own fail2ban.local still wins.
 # Nothing is changed unless fail2ban accepts the new configuration; otherwise the previous files
 # come back.
 PANEL_AUTH_LOG=/var/log/swizzin-panel/auth.log
 PANEL_F2B_FILES=(/etc/fail2ban/jail.d/swizzin-web.conf /etc/fail2ban/filter.d/swizzin-panel.conf /etc/fail2ban/filter.d/swizzin-scan.conf
-    /etc/fail2ban/filter.d/swizzin-filebrowser.conf)
+    /etc/fail2ban/filter.d/swizzin-filebrowser.conf /etc/fail2ban/fail2ban.d/swizzin-panel.conf)
+# The jails use your own ignoreip through %(known/ignoreip)s, which fail2ban can only resolve when some
+# [DEFAULT] defines ignoreip, and the stock jail.conf doesn't (it's commented out). This file gives it
+# fail2ban's own default (loopback). It is read before jail.conf (jail.conf includes paths-debian.conf,
+# fail2ban adds its .local), so an ignoreip you set anywhere (jail.conf, jail.d/, jail.local) wins.
+PANEL_F2B_DEFAULTS=/etc/fail2ban/paths-debian.local
+# 0 when swizzin may write $PANEL_F2B_DEFAULTS: jail.conf includes paths-debian.conf and the file is
+# absent or swizzin's own
+function _panel_f2b_defaults_ok() {
+    grep -qE '^\s*before\s*=\s*paths-debian\.conf' /etc/fail2ban/jail.conf 2> /dev/null || return 1
+    [[ ! -e $PANEL_F2B_DEFAULTS ]] || head -n1 "$PANEL_F2B_DEFAULTS" | grep -q '^# managed by swizzin'
+}
 # Writes the jail and filters into directory $1 (same layout as /etc/fail2ban); $2 = yes for the
-# nginx jails
+# nginx jails; $3 = yes to add the admin's own ignoreip (needs $PANEL_F2B_DEFAULTS)
 function panel_f2b_web_render() {
-    local out=$1 nginx_jails=$2
-    mkdir -p "$out/jail.d" "$out/filter.d"
+    local out=$1 nginx_jails=$2 known=${3:-yes} admin_ip=""
+    [[ $known == yes ]] && admin_ip=" %(known/ignoreip)s"
+    mkdir -p "$out/jail.d" "$out/filter.d" "$out/fail2ban.d"
+    cat > "$out/${PANEL_F2B_DEFAULTS##*/}" << 'EOFILTER'
+# managed by swizzin (panel_f2b_web_setup): fail2ban's own default ignoreip, for when no other file sets
+# one. Read before jail.conf, so an ignoreip in jail.conf, jail.d/ or jail.local replaces it.
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
+EOFILTER
+    cat > "$out/fail2ban.d/swizzin-panel.conf" << 'EOFILTER'
+# managed by swizzin (panel_f2b_web_setup): keep 8 days of ban history (fail2ban's default is 1 day)
+# so the panel's Security card can count the bans of the last 7 days. fail2ban.local still wins.
+[Definition]
+dbpurgeage = 8d
+EOFILTER
     cat > "$out/filter.d/swizzin-panel.conf" << 'EOFILTER'
 # managed by swizzin (panel_f2b_web_setup): wrong passwords at the swizzin panel.
 # The panel writes only the time and the address, e.g.
@@ -328,10 +432,12 @@ datepattern = {^LN-BEG}%%Y-%%m-%%dT%%H:%%M:%%S%%z
 EOFILTER
     cat > "$out/filter.d/swizzin-scan.conf" << 'EOFILTER'
 # managed by swizzin (panel_f2b_web_setup): requests for well-known attack paths that nothing on a
-# swizzin server serves, answered with an error (nginx access log, combined format)
+# swizzin server serves, answered with an error (nginx access log, combined format). The name must
+# start the request path (/wp-login.php, /.git/config): apps keep users' files deeper down
+# (/filebrowser/api/resources/x/.env, /nextcloud/remote.php/dav/.../.git/...) or in the query.
 [Definition]
-_paths = wp-login\.php|xmlrpc\.php|wp-config\.php|wp-admin/|wp-includes/|wp-content/|\.env(?:[.?/]|(?= ))|\.git/|\.svn/|\.aws/|\.ssh/|phpmyadmin|phpMyAdmin|pma/|myadmin/|mysqladmin|boaform|cgi-bin/|vendor/phpunit|HNAP1|actuator/|_ignition/|solr/admin|owa/auth|autodiscover/autodiscover\.xml|setup\.cgi|shell\.php|eval-stdin\.php
-failregex = ^<HOST> \S+ \S+ [^"]*"(?:GET|POST|HEAD|PUT|DELETE|OPTIONS|PROPFIND) (?:https?://[^/" ]+)?/(?:[^" ]*?/)?(?:%(_paths)s)[^" ]* HTTP/[0-9.]+" [45]\d\d\b
+_paths = wp-login\.php|xmlrpc\.php|wp-config\.php|wp-admin/|wp-includes/|wp-content/|\.env(?:[.?/]|(?= ))|\.git/|\.svn/|\.aws/|\.ssh/|phpmyadmin|phpMyAdmin|pma/|myadmin/|mysqladmin|boaform|cgi-bin/|vendor/phpunit|HNAP1|actuator/|_ignition/|solr/admin|owa/auth|setup\.cgi|shell\.php|eval-stdin\.php
+failregex = ^<HOST> \S+ \S+ [^"]*"(?:GET|POST|HEAD|PUT|DELETE|OPTIONS) (?:https?://[^/" ]+)?/(?:%(_paths)s)[^" ]* HTTP/[0-9.]+" [45]\d\d\b
 ignoreregex =
 EOFILTER
     cat > "$out/filter.d/swizzin-filebrowser.conf" << 'EOFILTER'
@@ -344,13 +450,14 @@ EOFILTER
     _f2b_jail() { # name filter logpath maxretry findtime bantime
         printf '\n[%s]\nenabled = true\nfilter = %s\nbackend = auto\nlogpath = %s\nport = http,https\n' "$1" "$2" "$3"
         printf 'maxretry = %s\nfindtime = %s\nbantime = %s\nbantime.increment = true\nbantime.maxtime = 1d\n' "$4" "$5" "$6"
-        printf 'ignoreip = 127.0.0.1/8 ::1 %%(swizzin_ignoreip)s\n'
+        printf 'ignoreip = 127.0.0.1/8 ::1%s %%(swizzin_ignoreip)s\n' "$admin_ip"
     }
     {
         echo "# managed by swizzin (panel_f2b_web_setup); rewritten by box update."
         echo "# Your own additions go in swizzin-web.local, e.g. addresses that must never be banned:"
         echo "#   [DEFAULT]"
         echo "#   swizzin_ignoreip = 203.0.113.7 198.51.100.0/24"
+        echo "# Addresses in your own ignoreip ([DEFAULT] in jail.local) are never banned here either."
         echo "[DEFAULT]"
         echo "swizzin_ignoreip ="
         _f2b_jail swizzin-panel swizzin-panel "$PANEL_AUTH_LOG" 8 10m 1h
@@ -366,7 +473,8 @@ EOFILTER
 function panel_f2b_web_setup() {
     command -v fail2ban-client > /dev/null 2>&1 || return 0
     [[ -d /etc/fail2ban/jail.d && -d /etc/fail2ban/filter.d ]] || return 0
-    local stage backup nginx_jails=no f changed=no rc=0
+    local stage backup nginx_jails=no f changed=no purge_changed=no rc=0 known=no purge
+    local -a files=("${PANEL_F2B_FILES[@]}")
     # the panel's own failure log: written by the panel (user swizzin), read by fail2ban (root)
     mkdir -p /var/log/swizzin-panel
     chown swizzin:swizzin /var/log/swizzin-panel 2> /dev/null || true
@@ -385,28 +493,41 @@ function panel_f2b_web_setup() {
         rm -rf "$stage"
         return 1
     }
-    panel_f2b_web_render "$stage" "$nginx_jails"
-    for f in "${PANEL_F2B_FILES[@]}"; do
-        cmp -s "${stage}${f#/etc/fail2ban}" "$f" || changed=yes
+    if _panel_f2b_defaults_ok; then
+        known=yes
+        files+=("$PANEL_F2B_DEFAULTS")
+    fi
+    mkdir -p /etc/fail2ban/fail2ban.d
+    panel_f2b_web_render "$stage" "$nginx_jails" "$known"
+    for f in "${files[@]}"; do
+        if ! cmp -s "${stage}${f#/etc/fail2ban}" "$f"; then
+            changed=yes
+            [[ $f == */fail2ban.d/* ]] && purge_changed=yes
+        fi
     done
     if [[ $changed == no ]]; then
         rm -rf "$stage" "$backup"
         return 0
     fi
-    for f in "${PANEL_F2B_FILES[@]}"; do
+    for f in "${files[@]}"; do
         if [[ -f $f ]]; then cp -p "$f" "${backup}/${f##*/}"; fi
         install -m 0644 -o root -g root "${stage}${f#/etc/fail2ban}" "$f"
     done
-    if ! fail2ban-client -t > /tmp/swizzin-f2b-test.log 2>&1; then
+    # the history length in effect: ours, or the admin's own fail2ban.local
+    purge=$(fail2ban-client -d 2> /dev/null | sed -nE "s/^\['set', 'dbpurgeage', '([^']+)'\]$/\1/p" | tail -n1)
+    if ! fail2ban-client -t > /tmp/swizzin-f2b-test.log 2>&1 || [[ -z $purge ]]; then
         rc=1
     elif systemctl is-active -q fail2ban; then
         if ! fail2ban-client reload >> "${log:-/dev/null}" 2>&1 || ! fail2ban-client status swizzin-panel > /dev/null 2>&1; then
             rc=1
+        elif [[ $purge_changed == yes ]]; then
+            # applied live: no restart, no bans lost
+            fail2ban-client set dbpurgeage "$purge" >> "${log:-/dev/null}" 2>&1 || true
         fi
     fi
     if ((rc)); then
         echo_warn "fail2ban didn't accept the new web jails; the previous fail2ban setup was restored (see /tmp/swizzin-f2b-test.log)"
-        for f in "${PANEL_F2B_FILES[@]}"; do
+        for f in "${files[@]}"; do
             if [[ -f ${backup}/${f##*/} ]]; then cp -p "${backup}/${f##*/}" "$f"; else rm -f "$f"; fi
         done
         if systemctl is-active -q fail2ban; then fail2ban-client reload >> "${log:-/dev/null}" 2>&1 || true; fi
@@ -416,14 +537,20 @@ function panel_f2b_web_setup() {
 }
 
 function panel_f2b_web_remove() {
-    local had=no f
+    local had=no f purge
     for f in "${PANEL_F2B_FILES[@]}"; do
         if [[ -f $f ]]; then had=yes; fi
         rm -f "$f"
     done
+    if [[ -f $PANEL_F2B_DEFAULTS ]] && head -n1 "$PANEL_F2B_DEFAULTS" | grep -q '^# managed by swizzin'; then
+        rm -f "$PANEL_F2B_DEFAULTS"
+    fi
     rm -rf /var/log/swizzin-panel
     if [[ $had == yes ]] && systemctl is-active -q fail2ban 2> /dev/null; then
         fail2ban-client reload > /dev/null 2>&1 || true
+        # back to the history length of fail2ban.conf / fail2ban.local
+        purge=$(fail2ban-client -d 2> /dev/null | sed -nE "s/^\['set', 'dbpurgeage', '([^']+)'\]$/\1/p" | tail -n1)
+        [[ -n $purge ]] && { fail2ban-client set dbpurgeage "$purge" > /dev/null 2>&1 || true; }
     fi
 }
 
@@ -451,20 +578,65 @@ function panel_healthy() {
     return 1
 }
 
-# Restart the panel and roll /opt/swizzin back to $1 (a commit) if it doesn't come up.
+# The panel's Python environment, and where a panel commit that didn't start is remembered
+PANEL_VENV=${PANEL_VENV:-/opt/.venv/swizzin}
+PANEL_FAILED=${PANEL_FAILED:-/var/lib/swizzin/panel-failed-commit}
+
+# Saves the exact package set of the panel's venv (pip freeze) to a new temp file and prints its path;
+# prints nothing if pip can't.
+function panel_pip_snapshot() {
+    local f
+    f=$(mktemp /tmp/swizzin-panel-pip.XXXXXX) || return 0
+    if "$PANEL_VENV/bin/pip" freeze > "$f" 2>> "${log:-/dev/null}" && [[ -s $f ]]; then
+        echo "$f"
+    else
+        rm -f "$f"
+    fi
+}
+
+# package names of pip freeze output on stdin, normalised (lowercase, - for _ and .)
+function _panel_pip_names() {
+    sed -nE 's/^([A-Za-z0-9][A-Za-z0-9._-]*)[[:space:]]*(==| @ ).*/\1/p' | tr 'A-Z_.' 'a-z--' | sort -u
+}
+
+# Puts the panel's venv back to snapshot $1: those exact versions, and packages that weren't there are
+# removed. Never fatal.
+function panel_pip_restore() {
+    local frozen=$1 extra
+    [[ -s $frozen ]] || return 0
+    if ! "$PANEL_VENV/bin/pip" install -q -r "$frozen" >> "${log:-/dev/null}" 2>&1; then
+        echo_warn "Couldn't reinstall the panel's previous Python packages; see ${log:-the box log}"
+    fi
+    extra=$(comm -13 <(_panel_pip_names < "$frozen") <("$PANEL_VENV/bin/pip" freeze 2> /dev/null | _panel_pip_names))
+    if [[ -n $extra ]]; then
+        # shellcheck disable=SC2086 # one name per word
+        "$PANEL_VENV/bin/pip" uninstall -y -q $extra >> "${log:-/dev/null}" 2>&1 || true
+    fi
+    chown -R swizzin: "$PANEL_VENV" 2> /dev/null || true
+    return 0
+}
+
+# Restart the panel and roll /opt/swizzin back to $1 (a commit) if it doesn't come up. $2 (optional) is
+# a panel_pip_snapshot taken before the new requirements were installed: the rollback puts those
+# packages back too, so a dependency bump can't keep the old code from starting. The commit that
+# failed is remembered in $PANEL_FAILED so box update doesn't try it again (scripts/upgrade/panel.sh).
 function panel_restart_or_rollback() {
-    local previous=$1 current
+    local previous=$1 frozen=${2:-} current
     current=$(panel_git rev-parse HEAD 2> /dev/null)
     systemctl restart panel
     if panel_healthy; then
+        rm -f "$PANEL_FAILED"
         return 0
     fi
     if [[ -n $previous && $previous != "$current" ]]; then
         echo_warn "Panel did not start on ${current:0:7}; rolling back to ${previous:0:7}"
+        mkdir -p "$(dirname "$PANEL_FAILED")"
+        echo "$current" > "$PANEL_FAILED"
         cp -a /opt/swizzin/core/custom /tmp/swizzin-custom.$$ 2> /dev/null
         panel_git reset -q --hard "$previous" >> ${log} 2>&1
         cp -a /tmp/swizzin-custom.$$/. /opt/swizzin/core/custom/ 2> /dev/null
         rm -rf /tmp/swizzin-custom.$$
+        panel_pip_restore "$frozen"
         systemctl restart panel
         if panel_healthy; then
             echo_warn "Panel rolled back and running. Check: journalctl -u panel -n 80"

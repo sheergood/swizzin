@@ -9,10 +9,15 @@
 # Upgrades run that app's own swizzin upgrade script (not `box upgrade`, which would first run a full
 # `box update`), an upgrade of the app's packages alone for apt apps, or the app's own updater for
 # Sonarr/Radarr/Prowlarr/Lidarr. Before it, a copy of the program and its data is taken with the app
-# stopped (the *arr apps keep running; their database is copied with SQLite's online backup). If the
-# app doesn't come back up, program and data are put back together: a new version may already have
-# changed the database, and the old program must get the old database. After a good upgrade that copy
-# is kept for the Roll back button, until the next upgrade.
+# stopped (the *arr apps keep running; their database is copied with SQLite's online backup). Without
+# room for a full copy of the data nothing is upgraded. If the app doesn't come back up, program and
+# data are put back together: a new version may already have changed the database, and the old program
+# must get the old database. After a good upgrade that copy is kept for the Roll back button, until the
+# next upgrade that changes the program (one that installs nothing new is recorded as unchanged).
+#
+# The job holds <upgrades>/.job-<app>.lock from start to end, so the update check leaves the app alone
+# meanwhile (it would see this job half done and record it, or drop its copy, as a change made outside
+# the panel).
 #
 # A rollback first copies the current version (so a rollback that fails can be undone), restores the
 # kept copy, checks the app runs that exact program again, and holds the app at that version.
@@ -21,6 +26,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin
 export DEBIAN_FRONTEND=noninteractive TERM=xterm HOME=/root
 
 APPS="autobrr filebrowser fbquantum plex navidrome netronome emby lounge jellyfin ombi sonarr radarr prowlarr lidarr"
+argv=("$@")
 mode=upgrade major=false by="" app=""
 while (($#)); do
     case "$1" in
@@ -41,6 +47,7 @@ done
 [[ " $APPS " == *" ${app} "* && -n $app ]] || exit 2
 [[ -z $by || $by =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]] || by=""
 lib=${SWZ_UPG_LIB:-/etc/swizzin/scripts/panel-upgrade-lib}
+check=${SWZ_UPG_CHECK:-/etc/swizzin/scripts/panel-updates-check}
 L() { /usr/bin/python3 -I "$lib" "$@"; }
 
 dir=${SWZ_UPG_DIR:-/var/lib/swizzin/upgrades}
@@ -75,8 +82,11 @@ refresh_check() {
     if [[ -f /etc/systemd/system/swizzin-updates.service ]]; then
         systemctl start swizzin-updates.service > /dev/null 2>&1 || true
     else
-        /usr/bin/python3 /etc/swizzin/scripts/panel-updates-check > /dev/null 2>&1 || true
+        /usr/bin/python3 "$check" > /dev/null 2>&1 || true
     fi
+}
+version_now() { # the version installed right now, read from the app itself (empty if it can't be told)
+    /usr/bin/python3 -I "$check" --installed "$app" 2> /dev/null || true
 }
 record() { # action result from to message
     L history-add "$app" --action "$1" --result "$2" --from "${3:-}" --to "${4:-}" --by "$by" \
@@ -114,11 +124,20 @@ on_exit() {
     write_state failed "The ${mode} was interrupted; see the log"
     record "$mode" failed "${from:-}" "" "The ${mode} was interrupted"
 }
+
+# the whole job runs under the app's job lock; flock -o keeps the lock in flock itself, so a service an
+# upgrade script starts never inherits it (and holds it after the job). Only another job of this app
+# holds it for long (the update check takes it for a moment): then this one leaves that one's state alone.
+lockf="${dir}/.job-${app}.lock"
+if [[ ${SWZ_UPG_JOB_LOCK:-} != "$lockf" ]]; then
+    SWZ_UPG_JOB_LOCK=$lockf exec flock -o -w 300 -E 4 "$lockf" /bin/bash "$0" "${argv[@]}"
+fi
 trap on_exit EXIT
 
 is_arr=false
 case "$app" in sonarr | radarr | prowlarr | lidarr) is_arr=true ;; esac
-from=$(L installed "$app" 2> /dev/null || true)
+from=$(version_now)
+[[ -n $from ]] || from=$(L installed "$app" 2> /dev/null || true)
 # the units to stop and start: those running now (a rollback also starts enabled ones that are down)
 while IFS= read -r u; do
     [[ -n $u ]] || continue
@@ -235,10 +254,28 @@ pkg_before=""
 copy=false
 if L can-rollback "$app"; then
     [[ $is_arr == true ]] || stop_units
-    L snap-save "$app" new >> "$log" 2>&1
-    case $? in
-        0 | 3) copy=true ;;
-        *) say "No copy could be taken; the upgrade goes ahead without one" ;;
+    out=$(L snap-save "$app" new 2>&1)
+    rc=$?
+    printf '%s\n' "$out" >> "$log"
+    case $rc in
+        0 | 3) copy=true ;; # 3: only the program part is missing; the data can still be put back
+        4 | 5)
+            # no full copy of the data (4: not enough free space): a failed upgrade, or one that changes
+            # the data, couldn't be undone, so nothing is changed
+            reason=$(tail -n1 <<< "$out")
+            L snap-drop "$app" new > /dev/null 2>&1
+            start_units
+            finished_ok=1
+            say "Nothing was changed: ${reason}"
+            trim_log
+            write_state failed "Not upgraded: ${reason}"
+            record upgrade failed "$from" "" "Not upgraded: ${reason}"
+            exit 0
+            ;;
+        *)
+            L snap-drop "$app" new > /dev/null 2>&1
+            say "No copy could be taken; the upgrade goes ahead without one"
+            ;;
     esac
 fi
 
@@ -286,6 +323,22 @@ if [[ -n $pkg && $is_arr == false ]]; then
         fi
     fi
 fi
+# script apps: an upgrade script that "worked" but left the very same program isn't an upgrade either
+# (keeping its copy would replace the real Roll back copy with one of the same version)
+if [[ -z $pkg && $is_arr == false && $rc -eq 0 ]]; then
+    same=false
+    if [[ $copy == true ]]; then
+        L snap-same "$app" new 2>> "$log" && same=true
+    else
+        to=$(version_now)
+        [[ -n $from && $to == "$from" ]] && same=true
+    fi
+    if [[ $same == true ]]; then
+        changed=false
+        say "${app} is still the same program${from:+ (${from})}: nothing newer was installed"
+        rc=100
+    fi
+fi
 
 healthy=true
 [[ $is_arr == true ]] || units_up || healthy=false
@@ -295,12 +348,15 @@ if [[ $rc -eq 0 && $healthy == true ]]; then
     msg="${app} upgraded"
     [[ -n $arr_msg ]] && msg=$arr_msg
     say "$msg"
+    # the version now installed, from the app itself: the last update check's answer would still be the
+    # old one (and is the old one for good if that app's check fails)
+    [[ -n $to ]] || to=$(version_now)
+    if [[ $copy == true ]]; then L snap-keep "$app" --from "$from" --to "$to" >> "$log" 2>&1 || true; fi
     trim_log
     write_state "done" "$msg"
-    refresh_check
-    [[ -n $to ]] || to=$(L installed "$app" 2> /dev/null || true)
-    if [[ $copy == true ]]; then L snap-keep "$app" --from "$from" --to "$to" >> "$log" 2>&1 || true; fi
+    # in the history before the check runs, like a rollback: the check then knows this change is the panel's
     record upgrade "done" "$from" "$to" "$msg"
+    refresh_check
     exit 0
 fi
 

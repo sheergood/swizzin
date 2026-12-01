@@ -223,7 +223,31 @@ lasthist() { python3 -c "import json,sys; e=json.load(open(sys.argv[1]))['entrie
 python3 /etc/swizzin/scripts/panel-host-collect > "$logs/panel-host-collect.log" 2>&1 || true
 step "update check" python3 /etc/swizzin/scripts/panel-updates-check || true
 if [[ -f /install/.autobrr.lock ]]; then
+    # put the previous autobrr release in place, so the panel has a real upgrade to make (an upgrade that
+    # installs the same version again is recorded as unchanged and keeps no new copy)
     t0=$(date +%s)
+    case "$(dpkg --print-architecture)" in arm64) abarch=arm64 ;; armhf) abarch=armv6 ;; *) abarch=x86_64 ;; esac
+    oldurl=$(curl -s -m 20 ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} "https://api.github.com/repos/autobrr/autobrr/releases?per_page=10" | python3 -c "
+import json, sys
+rel = [r for r in json.load(sys.stdin) if not r.get('prerelease') and not r.get('draft')]
+urls = [a['browser_download_url'] for a in (rel[1]['assets'] if len(rel) > 1 else [])
+        if a['name'].endswith('linux_' + sys.argv[1] + '.tar.gz')]
+print(urls[0] if urls else '')" "$abarch" 2> /dev/null)
+    abold=$(mktemp -d)
+    if [[ -n $oldurl ]] && curl -sfL -m 300 "$oldurl" -o "$abold/a.tar.gz" && tar -xzf "$abold/a.tar.gz" -C "$abold" &&
+        abbin=$(find "$abold" -type f -name autobrr | head -n1) && [[ -n $abbin ]]; then
+        systemctl stop "autobrr@${user}"
+        install -m 755 "$abbin" /usr/bin/autobrr
+        abctl=$(find "$abold" -type f -name autobrrctl | head -n1)
+        [[ -n $abctl ]] && install -m 755 "$abctl" /usr/bin/autobrrctl
+        rm -f "/home/${user}/.config/autobrr/autobrr.db"*   # an older version can't open a newer database
+        systemctl start "autobrr@${user}"
+        sleep 3
+        python3 /etc/swizzin/scripts/panel-updates-check > /dev/null 2>&1 || true
+    else
+        row "panel: put the previous autobrr in place" "➖" "" "couldn't download or unpack it (${oldurl:-no release found}); the upgrade below has nothing newer to install"
+    fi
+    rm -rf "$abold"
     step "panel upgrade autobrr" bash /etc/swizzin/scripts/panel-upgrade-run autobrr --by "$user"
     st=$(jobstate autobrr)
     if [[ $st == done* ]] && grep -q '"autobrr"' /var/lib/swizzin/upgrades/rollback.json 2> /dev/null; then

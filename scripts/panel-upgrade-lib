@@ -10,13 +10,17 @@
 #   history/<id>.log    the job log kept with each history entry (root:swizzin 0640)
 #   holds.json          apps held at a version                     (root:swizzin 0640)
 #   rollback.json       apps that can go back one version          (root:swizzin 0640)
+#   .job-<app>.lock     held by panel-upgrade-run while it upgrades or rolls back that app; the update
+#                       check doesn't record or undo anything for an app while its job runs
 #   snap/<app>/<slot>/  copies of an app's program and data         (root only, 0700)
 #                       new = taken just before an upgrade, last = the version before the current one,
 #                       undo = taken just before a rollback, so a failed rollback can be undone
 #
 # Safety: files in folders that belong to a user (home folders, /opt/Sonarr, /var/lib/jellyfin...) are
 # read and written by a child process running as that user, never as root, and every file is opened
-# without following symlinks. A user can only ever affect what they could already change themselves.
+# without following symlinks. A user can only ever affect what they could already change themselves:
+# a file is handled as the one user who controls every folder (and symlink) on the way to it, and not at
+# all when two users, or anyone, could change one of them.
 # Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
 import argparse
 import fcntl
@@ -44,7 +48,7 @@ FS = os.environ.get("SWZ_FS", "")          # tests only: a fake filesystem root 
 PANEL_GROUP = "swizzin"
 HISTORY_MAX = 200
 LOG_LINES = 300
-SPACE_MARGIN = 200 * 1024 * 1024           # free space left over after a copy
+SPACE_MARGIN = int(os.environ.get("SWZ_SPACE_MARGIN", 200 * 1024 * 1024))   # free space left over after a copy
 ARR_APPS = {"sonarr": ("v3", "Sonarr"), "radarr": ("v3", "Radarr"), "prowlarr": ("v1", "Prowlarr"), "lidarr": ("v1", "Lidarr")}
 APT_APPS = {"plex": ["plexmediaserver"], "jellyfin": ["jellyfin", "jellyfin-server", "jellyfin-web"],
             "ombi": ["ombi"], "emby": ["emby-server"]}
@@ -121,19 +125,26 @@ def read_json(path, default):
 
 
 class Locked:
-    """One writer at a time for the shared files."""
+    """One writer at a time for the shared files. With wait=False, .got says whether the lock was free."""
 
-    def __init__(self, name):
+    def __init__(self, name, wait=True):
         self.path = os.path.join(BASE, "." + name + ".lock")
+        self.wait = wait
+        self.got = False
 
     def __enter__(self):
         ensure_base()
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
+            self.got = True
+        except BlockingIOError:
+            self.got = False
         return self
 
     def __exit__(self, *a):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        if self.got:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
         os.close(self.fd)
 
 
@@ -221,28 +232,105 @@ def _safe_root_dir(d):
         cur = os.path.dirname(cur)
 
 
+def _group_members(gid):
+    """uids (not root) that may write where group gid may."""
+    try:
+        names = grp.getgrgid(gid).gr_mem
+    except KeyError:
+        return {-1}
+    out = set()
+    for n in names:
+        try:
+            out.add(pwd.getpwnam(n).pw_uid)
+        except KeyError:
+            pass
+    out.update(pw.pw_uid for pw in pwd.getpwall() if pw.pw_gid == gid)
+    out.discard(0)
+    return out
+
+
+def _controllers(path):
+    """Who besides root can change what path leads to: the owners of every folder on the way and of
+    every symlink followed (all of them, not just the last one), plus whoever may write to one of those
+    folders (-1: anyone). An empty set means only root can; None means the path can't be followed."""
+    who = set()
+    todo = [x for x in path.split("/") if x]
+    cur, hops = "/", 0
+
+    def note(st):
+        if st.st_uid != 0:
+            who.add(st.st_uid)
+        if stat.S_ISLNK(st.st_mode) or (stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX):
+            return                           # a sticky folder (/tmp): others can't replace what's in it
+        if st.st_mode & 0o002:
+            who.add(-1)
+        if st.st_mode & 0o020:
+            who.update(_group_members(st.st_gid))
+
+    try:
+        note(os.lstat("/"))
+        while todo:
+            name = todo.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                cur = os.path.dirname(cur)
+                continue
+            nxt = os.path.join(cur, name)
+            st = os.lstat(nxt)
+            note(st)
+            if stat.S_ISLNK(st.st_mode):
+                hops += 1
+                if hops > 40:
+                    return None
+                target = os.readlink(nxt)
+                todo = [x for x in target.split("/") if x] + todo
+                if target.startswith("/"):
+                    cur = "/"
+                continue
+            if not stat.S_ISDIR(st.st_mode) and todo:
+                return None
+            cur = nxt
+    except OSError:
+        return None
+    return who
+
+
 def actor_for(path, is_dir=False):
-    """(uid, gid) that may safely touch path: the owner of the folder it lives in (of the folder itself
-    for a program folder); root only when root alone controls that folder."""
+    """(uid, gid) that may safely touch path. A file: the one user who controls every folder and symlink
+    on the way to it (so a symlink a user plants in their own folder can't lead to someone else's),
+    root only when root alone does, nobody when two users or anyone could change the way there.
+    A program folder: its owner, and only when the folder it sits in is root's alone."""
     target = path if is_dir else os.path.dirname(path)
     if FS and os.geteuid() != 0:
         # tests: everything belongs to the test user
         return (os.geteuid(), os.getegid()) if os.path.isdir(target) else None
+    if not is_dir:
+        who = _controllers(target)
+        if who is None or -1 in who or len(who) > 1 or not os.path.isdir(target):
+            return None
+        if not who:
+            return 0, 0
+        uid = who.pop()
+        try:
+            return uid, pwd.getpwuid(uid).pw_gid
+        except KeyError:
+            return uid, os.stat(target).st_gid
     try:
-        st = os.lstat(target) if is_dir else os.stat(target)
+        st = os.lstat(target)
     except OSError:
         return None
-    if is_dir and not stat.S_ISDIR(st.st_mode):
+    if not stat.S_ISDIR(st.st_mode):
         return None
     if st.st_uid != 0:
         try:
             gid = pwd.getpwuid(st.st_uid).pw_gid
         except KeyError:
             gid = st.st_gid
-        if is_dir and not _safe_root_dir(os.path.dirname(target)):
+        if not _safe_root_dir(os.path.dirname(target)):
             return None                      # a program folder must sit in a folder only root controls
         return st.st_uid, gid
-    return (0, 0) if _safe_root_dir(target if is_dir else os.path.dirname(path)) else None
+    return (0, 0) if _safe_root_dir(target) else None
 
 
 # What runs as the files' owner: passed to python with -c, so it never depends on the owner being able
@@ -412,7 +500,13 @@ def _default_env(path, key):
         return None
 
 
-def _db(path, role="data"):
+def _db(path, role="data", live=False):
+    """A SQLite database with its -wal and -shm. A live one (the app keeps running) is copied with SQLite's
+    backup API, which gives one self-contained file: then its -wal and -shm are never copied, and are
+    removed when the copy is put back (a newer version's journal must never be replayed into it)."""
+    if live:
+        return [{"type": "sqlite", "path": path, "role": role}] + \
+            [{"type": "file", "path": path + s, "role": role, "optional": True, "fresh": True} for s in ("-wal", "-shm")]
     return [{"type": "file", "path": path + s, "role": role, "optional": True} for s in ("", "-wal", "-shm")]
 
 
@@ -474,8 +568,7 @@ def spec(app):
         prog, datadir = arr_layout(app)
         s["units"] = [app]
         s["live"] = True                 # the app installs its own update, so it keeps running while copied
-        s["items"] = [{"type": "dir", "path": prog, "role": "prog"},
-                      {"type": "sqlite", "path": "{}/{}.db".format(datadir, app), "role": "data"}]
+        s["items"] = [{"type": "dir", "path": prog, "role": "prog"}] + _db("{}/{}.db".format(datadir, app), live=True)
     return s
 
 
@@ -561,8 +654,25 @@ def program_fp(items):
     return [fingerprint(i) for i in items if i.get("role") == "prog"]
 
 
+def _write_meta(d, meta):
+    """meta.json of a copy, replaced in one step (a crash never leaves half of one)."""
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".meta.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(meta, f)
+        os.replace(tmp, os.path.join(d, "meta.json"))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def snap_save(app, slot):
-    """Copy the app's program and data into snap/<app>/<slot>. Returns (complete, reason)."""
+    """Copy the app's program and data into snap/<app>/<slot>. Returns (complete, reason); the copy's
+    "missing" says what's not in an incomplete one: "space" (nothing copied: not enough free space),
+    "data" (some data couldn't be copied) or "program"."""
     if app not in ROLLBACK_APPS:
         raise Fail("{} has no rollback copies".format(app))
     s = spec(app)
@@ -573,22 +683,30 @@ def snap_save(app, slot):
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d, mode=0o700)
     os.chmod(os.path.dirname(d), 0o700)
-    need = sum(_size(i) for i in s["items"])
+    need = sum(_size(i) for i in s["items"] if not i.get("fresh"))
     free = _free(d)
-    data_ok = free >= need + SPACE_MARGIN
-    complete, reasons = True, []
-    if not data_ok:
-        say("   not enough free space for a full copy (needs {} MB, {} MB free); keeping the program only".format(
-            need // 1048576, free // 1048576))
-        complete = False
-        reasons.append("not enough free space to keep a copy of its data")
+    if free < need + SPACE_MARGIN:
+        # a copy without the data can't undo an upgrade that changed the data: don't take half a copy
+        want = need + SPACE_MARGIN
+        reason = ("not enough free space for a safe update: a copy of {}'s program and data needs about {} MB free "
+                  "on the disk holding {}, and {} MB is free (free up about {} MB)").format(
+                      app, -(-want // 1048576), BASE, free // 1048576, -(-(want - free) // 1048576))
+        say("   " + reason)
+        _write_meta(d, {"app": app, "slot": slot, "at": now(), "items": [], "complete": False, "missing": "space",
+                        "reason": reason[:300], "fp": [], "version": installed_version(app)})
+        return False, reason[:300]
+    complete, reasons, missing = True, [], set()
     out_items = []
     for n, item in enumerate(s["items"]):
         it = dict(item, state="failed")
         path = p(item["path"]) if item.get("path") else None
         name = "{:03d}".format(n)
-        if item["role"] == "data" and not data_ok:
-            it["state"] = "skipped"
+        if item.get("fresh"):
+            # never copied: whatever is there when the copy is put back is removed (as its folder's owner)
+            act = actor_for(path)
+            if act:
+                it["uid"], it["gid"] = act
+            it["state"] = "absent"
         elif item["type"] == "debs":
             debdir = os.path.join(d, "debs")
             os.makedirs(debdir, exist_ok=True)
@@ -650,12 +768,13 @@ def snap_save(app, slot):
                     say("   copying {} failed ({})".format(item["path"], err or rc))
         if it["state"] == "failed" or (it["state"] == "absent" and not item.get("optional")):
             complete = False
+            missing.add("data" if item["role"] == "data" else "program")
             reasons.append("couldn't copy " + (item.get("path") or " ".join(item.get("pkgs", []))))
         out_items.append(it)
     meta = {"app": app, "slot": slot, "at": now(), "items": out_items, "complete": complete,
+            "missing": None if complete else ("data" if "data" in missing else "program"),
             "reason": "; ".join(reasons)[:300], "fp": program_fp(out_items), "version": installed_version(app)}
-    with open(os.path.join(d, "meta.json"), "w") as f:
-        json.dump(meta, f)
+    _write_meta(d, meta)
     say("   copy kept for {} ({}){}".format(app, slot, "" if complete else ": incomplete, " + meta["reason"]))
     return complete, meta["reason"]
 
@@ -675,6 +794,7 @@ def snap_restore(app, slot):
         name = "{:03d}".format(n)
         path = p(it["path"]) if it.get("path") else None
         if it["state"] in ("skipped", "failed") and it["type"] != "debs":
+            problems.append("there was no copy of {}".format(it["path"]))     # never report a partial restore as done
             continue
         if it["type"] == "debs":
             debs = sorted(glob.glob(os.path.join(d, "debs", "*.deb")))
@@ -717,8 +837,10 @@ def snap_restore(app, slot):
             continue
         if it["state"] == "absent" and not os.path.lexists(path):
             continue
+        # also for a file that wasn't there when the copy was taken: it's removed as the one user who
+        # controls the way to it, so a folder swapped for a symlink to someone else's never leads there
         act = actor_for(path)
-        if not act or (it["state"] == "present" and act[0] != it.get("uid")):
+        if not act or ("uid" in it and act[0] != it["uid"]) or (it["state"] == "present" and "uid" not in it):
             problems.append("{} now belongs to someone else".format(it["path"]))
             continue
         if it["state"] == "absent":
@@ -739,23 +861,37 @@ def snap_drop(app, slot):
     shutil.rmtree(slot_dir(app, slot), ignore_errors=True)
 
 
+def snap_same(app, slot):
+    """Is the program installed now exactly the one in this copy (an upgrade that changed nothing)?"""
+    meta = snap_meta(app, slot)
+    fp = meta.get("fp")
+    if not fp or any(f in ("unreachable", "unreadable", "not-a-file") for f in fp):
+        return False                         # can't tell: not the same
+    return program_fp(meta["items"]) == fp
+
+
 def snap_keep(app, frm, to):
-    """After a good upgrade: the copy taken before it becomes the one Roll back uses."""
+    """After a good upgrade: the copy taken before it becomes the one Roll back uses. Returns False (and
+    keeps the previous copy) when the program didn't change: that copy would only go back to itself."""
     meta = snap_meta(app, "new")
     if not meta:
-        return
+        return True
+    if snap_same(app, "new"):
+        snap_drop(app, "new")
+        say("   the program didn't change, so the copy kept for Roll back stays as it was")
+        return False
     snap_drop(app, "last")
     if not meta.get("complete"):
         snap_drop(app, "new")
         say("   no rollback copy kept: " + (meta.get("reason") or "the copy was incomplete"))
         write_rollbacks()
-        return
+        return True
     meta.update(slot="last", previous=frm or meta.get("version"), current=to, kept=now(),
                 fp_after=program_fp(meta["items"]))
-    with open(os.path.join(slot_dir(app, "new"), "meta.json"), "w") as f:
-        json.dump(meta, f)
+    _write_meta(slot_dir(app, "new"), meta)
     os.rename(slot_dir(app, "new"), slot_dir(app, "last"))
     write_rollbacks()
+    return True
 
 
 def snap_check(app):
@@ -776,13 +912,13 @@ def snap_verify(app, slot):
 
 
 def write_rollbacks():
-    out = {}
-    for app in ROLLBACK_APPS:
-        m = snap_meta(app, "last")
-        if m.get("complete"):
-            out[app] = {"previous": m.get("previous"), "current": m.get("current"), "at": m.get("kept")}
-    ensure_base()
-    write_public(os.path.join(BASE, "rollback.json"), out)
+    with Locked("rollbacks"):
+        out = {}
+        for app in ROLLBACK_APPS:
+            m = snap_meta(app, "last")
+            if m.get("complete"):
+                out[app] = {"previous": m.get("previous"), "current": m.get("current"), "at": m.get("kept")}
+        write_public(os.path.join(BASE, "rollback.json"), out)
 
 
 # --------------------------------------------------------------------------- history
@@ -828,19 +964,27 @@ def note_detected(app, old, new):
     """The update check saw a version change the panel didn't make: record it (once)."""
     if not old or not new or old == new:
         return False
-    for e in history_entries()[:50]:
-        if e.get("app") != app:
-            continue
-        if e.get("to") == new and now() - int(e.get("finished") or 0) < 3 * 86400:
-            return False                     # the panel's own update or rollback, already in the history
-        break
-    newer = [int(x) for x in re.findall(r"\d+", new)[:4]] > [int(x) for x in re.findall(r"\d+", old)[:4]]
-    history_add(app, "detected", "info", old, new,
-                message="Updated outside the panel" if newer else "Changed outside the panel")
-    # a copy kept for Roll back no longer fits a version someone else installed
-    if app in ROLLBACK_APPS and snap_meta(app, "last"):
-        snap_drop(app, "last")
-        write_rollbacks()
+    # while this app's upgrade or rollback runs (its job holds the lock), what the check sees is that
+    # job's own work half done: recording it, or dropping its copy, would undo a good rollback or upgrade
+    with Locked("job-" + app, wait=False) as lock:
+        if not lock.got:
+            return False
+        for e in history_entries()[:50]:
+            if e.get("app") != app:
+                continue
+            if e.get("to") == new and now() - int(e.get("finished") or 0) < 3 * 86400:
+                return False                 # the panel's own update or rollback, already in the history
+            break
+        last = snap_meta(app, "last") if app in ROLLBACK_APPS else {}
+        if last.get("fp_after") and program_fp(last["items"]) == last["fp_after"]:
+            return False                     # still exactly the program the panel's own upgrade installed
+        newer = [int(x) for x in re.findall(r"\d+", new)[:4]] > [int(x) for x in re.findall(r"\d+", old)[:4]]
+        history_add(app, "detected", "info", old, new,
+                    message="Updated outside the panel" if newer else "Changed outside the panel")
+        # a copy kept for Roll back no longer fits a version someone else installed
+        if last:
+            snap_drop(app, "last")
+            write_rollbacks()
     return True
 
 
@@ -988,7 +1132,7 @@ def main(argv):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for c in ("units", "snap-check", "snap-verify-last", "snap-verify-undo", "rollbacks", "installed", "can-rollback"):
         sub.add_parser(c).add_argument("app", choices=APPS)
-    for c in ("snap-save", "snap-restore", "snap-drop"):
+    for c in ("snap-save", "snap-restore", "snap-drop", "snap-same"):
         x = sub.add_parser(c)
         x.add_argument("app", choices=APPS)
         x.add_argument("slot", choices=SLOTS)
@@ -1025,8 +1169,18 @@ def main(argv):
         elif a.cmd == "installed":
             print(installed_version(a.app) or "")
         elif a.cmd == "snap-save":
-            complete, _ = snap_save(a.app, a.slot)
-            return 0 if complete else 3
+            # 0 complete; 3 the program couldn't be copied; 4 not enough free space (nothing copied);
+            # 5 some data couldn't be copied. On 4 and 5 the last line printed says why.
+            complete, reason = snap_save(a.app, a.slot)
+            if complete:
+                return 0
+            missing = snap_meta(a.app, a.slot).get("missing")
+            if missing in ("space", "data"):
+                print(reason if missing == "space" else "couldn't keep a copy of all of {}'s data: {}".format(a.app, reason))
+                return 4 if missing == "space" else 5
+            return 3
+        elif a.cmd == "snap-same":
+            return 0 if snap_same(a.app, a.slot) else 1
         elif a.cmd == "snap-restore":
             ok, _ = snap_restore(a.app, a.slot)
             return 0 if ok else 1
@@ -1035,7 +1189,7 @@ def main(argv):
             if a.slot == "last":
                 write_rollbacks()
         elif a.cmd == "snap-keep":
-            snap_keep(a.app, a.frm, a.to)
+            return 0 if snap_keep(a.app, a.frm, a.to) else 3
         elif a.cmd == "snap-check":
             m = snap_check(a.app)
             print("{}\t{}".format(m.get("previous") or "", m.get("current") or ""))
@@ -1050,7 +1204,7 @@ def main(argv):
         elif a.cmd == "hold":
             hold(a.app, a.version or installed_version(a.app) or "current", a.by, a.why, a.quiet)
         elif a.cmd == "release":
-            return 0 if release(a.app, a.by) else 1
+            return 0 if release(a.app, a.by) else 3      # 3: it wasn't held
         elif a.cmd == "held":
             h = holds().get(a.app)
             if not h:

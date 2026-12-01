@@ -22,7 +22,10 @@
 #
 # Readings that can't be real are dropped: 0 °C or less and 125 °C or more (an unconnected board input reads
 # 127), "disabled"/"no reading" controller sensors, and the coarse low/medium/high CPU states some Supermicro
-# boards report instead of a number. Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
+# boards report instead of a number. A sensor's own limit (crit, else max) is used whenever it's plausible,
+# also once the reading has passed it. History stamped more than an hour ahead (written once while the clock
+# was wrong) is dropped, so the hourly roll-up and the 48-hour trim carry on.
+# Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
 import fcntl
 import glob
 import grp
@@ -43,6 +46,7 @@ PANEL_GROUP = "swizzin"
 RECENT_HOURS = 48
 HOURLY_DAYS = 31
 SMART_FRESH = 30 * 60
+SKEW = 3600                           # a time further ahead than this was written with a wrong clock
 LOW, HIGH = 0.0, 125.0                # outside (LOW, HIGH): not a real temperature
 
 # group: label, default limit (°C) used when the sensor doesn't give its own
@@ -183,7 +187,8 @@ def read_hwmon():
                 v = _read(inp.replace("_input", k))
                 if v and re.match(r"^\d+$", v):
                     v = int(v) / 1000
-                    if 30 < v <= HIGH and v > c:
+                    # also when the reading is already past it: that's exactly when the limit matters
+                    if 30 < v <= HIGH:
                         lim = v
                         break
             if chip in CPU_CHIPS and re.match(r"(Core\s*\d+|Tccd\d+)$", label):
@@ -377,8 +382,15 @@ def collect(t=None):
         hours = hdoc.get("hours") if isinstance(hdoc.get("hours"), dict) else {}
         labels = hdoc.get("sensors") if isinstance(hdoc.get("sensors"), dict) else {}
         this_hour = t - t % 3600
-        if int(hdoc.get("rolled") or 0) < this_hour:
-            samples = read_recent()
+        # anything stamped more than an hour ahead was written while the clock was wrong: forget it, or the
+        # roll-up would wait for that time to come round, and recent.jsonl grow until then
+        hours = {h: v for h, v in hours.items() if str(h).isdigit() and int(h) <= t + SKEW}
+        rolled = hdoc.get("rolled")
+        rolled = rolled if isinstance(rolled, int) and rolled <= t + SKEW else 0
+        found = read_recent()
+        samples = [s for s in found if s["t"] <= t + SKEW]
+        keep = [s for s in samples if s["t"] >= t - RECENT_HOURS * 3600]
+        if rolled < this_hour:
             aggregate(samples, hours, this_hour)
             cut = this_hour - HOURLY_DAYS * 86400
             hours = {h: v for h, v in hours.items() if int(h) >= cut}
@@ -387,7 +399,10 @@ def collect(t=None):
             live = {sid for v in hours.values() for sid in v} | {s["id"] for s in sensors}
             labels = {k: v for k, v in labels.items() if k in live}
             write_file("hourly.json", json.dumps({"rolled": this_hour, "hours": hours, "sensors": labels}, separators=(",", ":")))
-            keep = [s for s in samples if s["t"] >= t - RECENT_HOURS * 3600]
+        # 48 hours of readings, trimmed by time whether or not an hour was rolled up: with each roll-up, and
+        # straight away when readings from the future had to go or old ones are more than an hour overdue
+        if rolled < this_hour or len(samples) < len(found) or \
+                any(s["t"] < t - (RECENT_HOURS + 1) * 3600 for s in samples):
             write_file("recent.jsonl", "".join(json.dumps(s, separators=(",", ":")) + "\n" for s in keep))
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)

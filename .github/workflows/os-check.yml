@@ -101,6 +101,12 @@ jobs:
           done
           echo "::group::swizzin.log (last 200 lines)"; tail -n 200 results/swizzin-logs/swizzin.log 2> /dev/null | sed 's/\x1b\[[0-9;]*m//g'; echo "::endgroup::"
           echo "::group::swizzin.log (download errors)"; grep -nE 'curl: \([0-9]+\)|^wget: |ERROR [45][0-9][0-9]|Could not resolve' results/swizzin-logs/swizzin.log 2> /dev/null | tail -n 40; echo "::endgroup::"
+          # an "Apt failed" install says why only in dpkg's own output: show it here
+          docker cp swz:/var/log/apt results/apt-logs 2> /dev/null || true
+          echo "::group::apt and dpkg errors"
+          grep -nE -B8 -A4 'dpkg: (error|dependency problems|warning: .*(overwrit|failed))|trying to overwrite|Errors were encountered|returned error exit status|^E: ' \
+            results/swizzin-logs/swizzin.log results/apt-logs/term.log 2> /dev/null | sed 's/\x1b\[[0-9;]*m//g' | tail -n 150
+          echo "::endgroup::"
           echo "::group::swizzin.log (Deluge build)"; sed -n '/Building Deluge/,/Configuring Deluge/p' results/swizzin-logs/swizzin.log 2> /dev/null | sed 's/\x1b\[[0-9;]*m//g' | tail -n 150; echo "::endgroup::"
       - uses: actions/upload-artifact@v4
         if: always()

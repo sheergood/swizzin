@@ -5,11 +5,12 @@ name: upstream-sync
 #
 #   1. merge   — merge upstream commits that are old enough (QUARANTINE_DAYS) into the scratch
 #                branch `upstream-sync` (real branches untouched)
-#   2. test    — run this fork's full CI on that branch, and a real install + box update in a
-#                Debian 12 container (os-check.yml)
+#   2. test    — run this fork's full CI on the merged commit (by its SHA, so a later push to the
+#                scratch branch can't swap in an untested one), and a real install + box update in
+#                Debian containers (os-check.yml)
 #   3. promote — only if CI passed AND the change doesn't need your approval: tag the current
-#                master as pre-sync-* (instant rollback point), fast-forward master and custom,
-#                tag the result sync-*
+#                master as pre-sync-* (instant rollback point), fast-forward master and custom in
+#                one atomic push (both or neither), tag the result sync-*
 #   4. report  — an issue when something needs you (approval, conflict, failed CI); closed again
 #                once a later run gets the update onto master
 # The rules are in .github/upstream-sync.conf; see FORK.md, "Upstream updates".
@@ -79,7 +80,7 @@ jobs:
     if: needs.merge.outputs.status == 'merged' || needs.merge.outputs.status == 'review'
     uses: ./.github/workflows/fork-ci.yml
     with:
-      ref: upstream-sync
+      ref: ${{ needs.merge.outputs.sha }}   # the exact commit promote pushes, not the branch name
 
   os:
     # a real fresh install + apps + box update in a Debian container (os-check.yml)
@@ -87,7 +88,7 @@ jobs:
     if: needs.merge.outputs.status == 'merged' || needs.merge.outputs.status == 'review'
     uses: ./.github/workflows/os-check.yml
     with:
-      ref: upstream-sync
+      ref: ${{ needs.merge.outputs.sha }}
 
   promote:
     needs: [merge, test, os]
@@ -97,24 +98,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: fast-forward master and custom (never forced), with rollback tags
+      - name: fast-forward master and custom together (never forced), with rollback tags
         env:
           SHA: ${{ needs.merge.outputs.sha }}
           BASE_SHA: ${{ needs.merge.outputs.base_sha }}
           UP: ${{ needs.merge.outputs.upstream }}
-        run: |
-          set -e
-          git fetch --quiet origin "$TEST_BRANCH"
-          stamp="$(date -u +%Y%m%d)-${UP:0:7}"
-          # the version servers ran before this update: `SWIZ_GIT_REF=tags/pre-sync-... box update`
-          git push origin "$BASE_SHA:refs/tags/pre-sync-$stamp" || echo "::warning::tag pre-sync-$stamp exists"
-          for b in $TARGETS; do
-            # a plain push only succeeds as a fast-forward; if a branch moved since the merge it is
-            # refused and reported, never overwritten
-            git push origin "$SHA:refs/heads/$b"
-            echo "::notice::$b -> ${SHA:0:7}"
-          done
-          git push origin "$SHA:refs/tags/sync-$stamp" || echo "::warning::tag sync-$stamp exists"
+        # one atomic, fast-forward-only push: if master or custom moved since the merge, neither is
+        # moved and the report says so (see upstream-merge.sh, "promote")
+        run: bash .github/scripts/upstream-merge.sh promote
 
   report:
     needs: [merge, test, os, promote]
@@ -211,13 +202,13 @@ jobs:
               what="The new commits from \`$up\` merged cleanly, but the fork's tests failed on the result ([see the failing job]($RUN_URL)). Changes:" ;;
             merged:success:*)
               title="Upstream update passed CI but couldn't be moved onto master/custom"
-              what="The merge passed CI, but \`master\` or \`custom\` changed while it was running, so it was not forced over them. The next weekly run will try again; or run the workflow by hand now. Changes:" ;;
+              what="The merge passed CI, but \`master\` or \`custom\` changed while it was running, so it was not forced over them and neither branch was moved. If \`custom\` has commits of its own that \`master\` doesn't, merge \`master\` into \`custom\` first. The next weekly run will try again; or run the workflow by hand now. Changes:" ;;
             *)
               title="Upstream sync job failed"
               what="The weekly sync job itself failed ([log]($RUN_URL)). Changes:" ;;
           esac
           nochange="**Nothing was changed:** \`master\` and \`custom\` are untouched, so servers running \`box update\` keep the current, tested version."
-          [ "$PROMOTE" = failure ] && nochange="**Nothing was forced:** a branch that had moved was left as it is ([which one is in the log]($RUN_URL)); servers only ever get commits that passed CI."
+          [ "$PROMOTE" = failure ] && nochange="**Nothing was changed or forced:** \`master\` and \`custom\` are moved together in one atomic push, and one of them had moved ([which one is in the log]($RUN_URL)), so both were left as they are. Servers only ever get commits that passed CI."
           body=$(printf '%s\n' \
             "$what" "" "${FILES:-}" "" \
             "$nochange" "" \

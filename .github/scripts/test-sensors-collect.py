@@ -3,7 +3,9 @@
 #   - the Intel DH67BL's real readings: CPU package + hottest core, PECI, SYSTIN/CPUTIN, chipset; AUXTIN (127)
 #     and the 0 inputs dropped; drivetemp/nvme left to SMART; ACPI zone only when nothing else covers the board
 #   - Dell, HPE and Supermicro controller (IPMI) output grouped right, disabled/discrete sensors skipped
-#   - history: one line per run, hourly min/average/max exactly right, 48 hours / 31 days kept, files 0640
+#   - a chip's own limit is kept once the reading has passed it (it doesn't fall back to a higher default)
+#   - history: one line per run, hourly min/average/max exactly right, 48 hours / 31 days kept, files 0640;
+#     one run with the clock in the future doesn't stop the roll-ups or the 48-hour trim
 #   - the driver probe: nothing on a virtual machine, controller drivers (not board chips) when there's a BMC,
 #     board-chip drivers kept only when they find a chip
 import importlib.machinery
@@ -142,6 +144,16 @@ class Reading(Base):
         self.assertIn("hw:coretemp:coretemp.0:Package id 0", ids)
         self.assertIn("smart:WD-1", ids)
 
+    def test_limit_kept_past_it(self):
+        chip(self.hw, 0, "coretemp", [("Package id 0", 99000, 98000), ("Core 0", 99000, 98000), ("Core 1", 60000, 98000)],
+             device="coretemp.0")
+        chip(self.hw, 1, "nct6775", [("SYSTIN", 77000, 75000), ("CPUTIN", 50000, 20000)], device="nct6775.656")
+        lim = {s["label"]: s["limit"] for s in self.lib.read_all()}
+        self.assertEqual(lim["CPU package"], 98.0)                 # not the CPU group's 95
+        self.assertEqual(lim["Hottest core"], 98.0)
+        self.assertEqual(lim["System (SYSTIN)"], 75.0)             # not the board's 80
+        self.assertEqual(lim["Near the CPU socket (CPUTIN)"], 80)  # a 20 °C "limit" can't be real: the default
+
     def test_unlabelled_chips_named(self):
         chip(self.hw, 0, "pch_cannonlake", [("", 55000)], device="0000:00:12.2")
         chip(self.hw, 1, "jc42", [("", 38000)], device="0-0018")
@@ -219,6 +231,35 @@ class History(Base):
         self.lib.collect(t0 + 40 * 86400)
         hdoc = jload(os.path.join(self.base, "hourly.json"))
         self.assertTrue(all(int(h) >= t0 + 40 * 86400 - 31 * 86400 - 3600 for h in hdoc["hours"]))
+
+    def test_clock_once_in_the_future(self):
+        self.dh67bl()
+        t0 = 1_800_000_000 - 1_800_000_000 % 3600
+        for i in range(30):                                # an hour of normal readings
+            self.lib.collect(t0 + i * 120)
+        self.lib.collect(t0 + 10 * 365 * 86400)            # one run with the clock ten years ahead
+        for i in range(30, 120):                           # then three more hours with the right time
+            self.lib.collect(t0 + i * 120)
+        hdoc = jload(os.path.join(self.base, "hourly.json"))
+        # the hours after it are rolled up again (what the wrong run itself trimmed as "too old" is gone)
+        self.assertEqual(sorted(int(h) for h in hdoc["hours"]), [t0 + 3600, t0 + 2 * 3600])
+        self.assertEqual(hdoc["rolled"], t0 + 3 * 3600)
+        ts = [json.loads(x)["t"] for x in tread(os.path.join(self.base, "recent.jsonl")).splitlines()]
+        self.assertLessEqual(max(ts), t0 + 119 * 120)      # the future reading is gone
+        self.lib.collect(t0 + 52 * 3600)
+        self.assertEqual(len(tread(os.path.join(self.base, "recent.jsonl")).splitlines()), 1)
+
+    def test_recent_trimmed_without_a_rollup(self):
+        t = 1_800_000_000 - 1_800_000_000 % 3600 + 600
+        os.makedirs(self.base)
+        with open(os.path.join(self.base, "recent.jsonl"), "w") as f:
+            for ago in (60 * 3600, 50 * 3600, 3600):
+                f.write(json.dumps({"t": t - ago, "v": {"a": 40}}) + "\n")
+        with open(os.path.join(self.base, "hourly.json"), "w") as f:
+            json.dump({"rolled": t - t % 3600, "hours": {}, "sensors": {}}, f)   # this hour already rolled up
+        self.lib.collect(t)
+        ts = [json.loads(x)["t"] for x in tread(os.path.join(self.base, "recent.jsonl")).splitlines()]
+        self.assertEqual(ts, [t - 3600, t])
 
     def test_broken_lines_skipped(self):
         os.makedirs(self.base)

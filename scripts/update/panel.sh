@@ -55,6 +55,9 @@ if [[ -f /install/.panel.lock ]]; then
     (panel_sudoers) || echo_warn "Couldn't update the panel's sudo rules; kept the current ones"
 
     # Optional panel extras run in subshells: a failure here only warns, it never aborts box update.
+    # Extras already installed get swizzin's current unit files (enabled/disabled left as it is);
+    # missing ones are set up below.
+    (panel_extras_refresh) || echo_warn "Couldn't refresh the panel's background jobs; they keep their previous settings"
     if [[ ! -f /etc/systemd/system/swizzin-smart.timer ]]; then
         echo_progress_start "Adding SMART collector for the panel"
         (panel_smart_setup) || echo_warn "SMART collector setup failed; drive health will be unavailable"
@@ -83,25 +86,6 @@ if [[ -f /install/.panel.lock ]]; then
         echo_progress_start "Adding fail2ban snapshot for the panel"
         (panel_f2b_setup) || echo_warn "fail2ban snapshot setup failed; the Security card will be empty"
         echo_progress_done
-    fi
-
-    fbq_conf="/home/$(_get_master_username 2> /dev/null)/.config/fbquantum/config.yaml"
-    if [[ -f /install/.fbquantum.lock && -f /etc/swizzin/scripts/upgrade/fbquantum.sh && -f $fbq_conf ]] &&
-        (. /etc/swizzin/sources/functions/fbquantum && [[ $(fbquantum_config_version "$fbq_conf") -lt $FBQ_CONFIG_VERSION ]]); then
-        # Quantum's own config is older than its nginx config: move both together (with rollback),
-        # never the nginx side alone, which would leave Quantum's login unusable.
-        echo_progress_start "Updating the FileBrowser Quantum setup"
-        bash /etc/swizzin/scripts/upgrade/fbquantum.sh >> "$log" 2>&1 || echo_warn "FileBrowser Quantum setup update failed and was rolled back; see ${log}"
-        echo_progress_done
-    elif [[ -f /install/.fbquantum.lock && -f /etc/swizzin/scripts/nginx/fbquantum.sh ]]; then
-        # keep FileBrowser Quantum's nginx config current (it has its own login page)
-        cp -p /etc/nginx/apps/fbquantum.conf /tmp/fbquantum.conf.prev 2> /dev/null
-        if bash /etc/swizzin/scripts/nginx/fbquantum.sh >> "$log" 2>&1 && nginx -t > /dev/null 2>&1; then
-            systemctl reload nginx
-        elif [[ -f /tmp/fbquantum.conf.prev ]]; then
-            cp -p /tmp/fbquantum.conf.prev /etc/nginx/apps/fbquantum.conf    # never leave nginx unloadable
-            echo_warn "Couldn't refresh FileBrowser Quantum's nginx config; kept the previous one"
-        fi
     fi
 
     # Torrent racing and Discord alerts were added then removed (sheergood-8/9): take away what a

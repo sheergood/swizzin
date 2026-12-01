@@ -19,12 +19,18 @@
 # a library (an *arr hard link) is counted once, as a download. du reports blocks in use like df does, so
 # the categories and "other" add up to the filesystem's used space.
 #
+# Only folders on a filesystem the panel lists are scanned: one on another filesystem mounted below it (a
+# mergerfs pool, an rclone remote, a USB disk) is never counted or read. A user's download and settings
+# folders count only when they're really that user's (inside their home, or a folder they own), so a
+# symlink or a client setting can't make root measure, and publish, somebody else's folders.
+#
 # Read-only towards the system. Runs at the lowest CPU and disk priority (see the timer's service).
 # Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
 import glob
 import grp
 import json
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -41,6 +47,7 @@ FS = os.environ.get("SWZ_FS", "")              # tests only: a fake filesystem r
 PANEL_GROUP = "swizzin"
 KEEP_DAYS = 90
 MIN_GAP = 2 * 3600 - 300                       # one sample per ~2 hours, however often this runs
+SKEW = 3600                                    # a time further ahead than this was written with a wrong clock
 SCAN_EVERY = 6 * 3600 - 300
 DU_TIMEOUT = 45 * 60
 TOP = 8                                        # biggest folders kept per category
@@ -188,15 +195,43 @@ def mount_of(path, mlist):
     return best
 
 
+def dev_of(path):
+    try:
+        return os.stat(path).st_dev
+    except OSError:
+        return None
+
+
+def on_mount(path, mnt):
+    """True when path really is on the filesystem mounted at mnt, not on another one mounted below it that the
+    panel doesn't list (mergerfs, rclone and other FUSE mounts, a disk mounted inside a folder)."""
+    d = dev_of(path)
+    return d is not None and d == dev_of(mnt)
+
+
 # --------------------------------------------------------------------------- history
 def record_history(mlist, t=None):
+    """Add a sample for every listed filesystem. A filesystem that isn't there this time (a nofail disk that
+    didn't mount, a USB disk, NFS that came up late, /proc/mounts unreadable) keeps its history until its
+    samples age out. Samples from more than an hour in the future (the clock was wrong once) are dropped,
+    or no new sample would ever be "2 hours after" them."""
     t = t or now()
     h = read_json(HIST, {})
     ms = h.get("mounts") if isinstance(h.get("mounts"), dict) else {}
     cut = t - KEEP_DAYS * 86400
+
+    def kept(m):
+        pts = ms.get(m) if isinstance(ms.get(m), list) else []
+        return [x for x in pts if isinstance(x, list) and len(x) == 4 and isinstance(x[0], (int, float))
+                and cut <= x[0] <= t + SKEW]
     out = {}
+    for m in ms:
+        if isinstance(m, str) and m.startswith("/") and m not in mlist:
+            pts = kept(m)
+            if pts:
+                out[m] = pts
     for m in mlist:
-        pts = [x for x in (ms.get(m) or []) if isinstance(x, list) and len(x) == 4 and x[0] >= cut]
+        pts = kept(m)
         try:
             size, used, avail = usage(m)
         except OSError:
@@ -218,6 +253,30 @@ def _ini_value(text, keys):
         if k.strip() in keys and v.strip():
             out.append(v.strip())
     return out
+
+
+def uid_of(u):
+    try:
+        return pwd.getpwnam(u).pw_uid
+    except KeyError:
+        return None
+
+
+def users_own(u, path):
+    """A folder from a user's own settings (or a symlink in their home) counts only when it's really theirs:
+    inside their home once symlinks are followed, or a folder they own (a master's /mnt/data/downloads).
+    Anything else would make root measure somebody else's folders and show their names and sizes."""
+    if not isinstance(path, str) or not path.startswith("/") or "\n" in path or len(path) > 1024:
+        return False
+    home = os.path.realpath(p("/home/" + u))
+    real = os.path.realpath(p(os.path.normpath(path)))
+    if real == home or real.startswith(home.rstrip("/") + "/"):
+        return True
+    uid = uid_of(u)
+    try:
+        return uid is not None and uid != 0 and os.stat(real).st_uid == uid
+    except OSError:
+        return False
 
 
 def download_dirs(u):
@@ -278,12 +337,12 @@ def category_paths(ulist):
     """[(category, path)] before cleaning; paths as on the real system."""
     out = []
     for u in ulist:
-        out += [("downloads", d) for d in download_dirs(u)]
+        out += [("downloads", d) for d in download_dirs(u) if users_own(u, d)]
     out += [("media", d) for d in media_dirs()]
     out += [("mediadata", d) for d in ("/var/lib/plexmediaserver", "/var/lib/jellyfin", "/var/cache/jellyfin", "/var/lib/emby")]
     out += [("apps", "/opt")]
     for u in ulist:
-        out += [("apps", "/home/{}/.config".format(u)), ("apps", "/home/{}/.local".format(u))]
+        out += [("apps", d) for d in ("/home/{}/.config".format(u), "/home/{}/.local".format(u)) if users_own(u, d)]
     out += [("homes", "/home")]
     out += [("logs", "/var/log")]
     out += [("system", d) for d in ("/usr", "/var", "/etc", "/root", "/srv", "/tmp", "/bin", "/sbin", "/lib", "/lib64")]
@@ -334,6 +393,8 @@ def du_order(pairs):
 def run_du(paths):
     """{path: KiB} for each folder (its own total, minus what earlier folders already counted) and for
     each of its first-level subfolders."""
+    if not paths:
+        return {}                                  # du with no folder would measure the current one
     cmd = ["du", "-x", "-k", "-d", "1", "--"] + paths
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=DU_TIMEOUT)
@@ -353,8 +414,6 @@ def run_du(paths):
 def scan(mlist, t=None):
     t = t or now()
     start = time.time()
-    pairs = du_order(clean_paths(category_paths(users())))
-    sizes = run_du([path for _, path in pairs])
     result = {}
     for m in mlist:
         try:
@@ -363,17 +422,25 @@ def scan(mlist, t=None):
             continue
         result[m] = {"size": size, "used": used, "avail": avail, "cats": {}, "other": 0}
     real_mounts = {os.path.realpath(p(m)): m for m in result}
-    for cat, path in pairs:
-        m = mount_of(path, list(real_mounts))
-        if m is None or path not in sizes:
+    # each folder with the listed filesystem it's on; a folder on a filesystem the panel doesn't list (a
+    # FUSE pool or remote mounted below / or /home) is left out before du ever reads it
+    placed = []
+    for cat, path in du_order(clean_paths(category_paths(users()))):
+        rm = mount_of(path, list(real_mounts))
+        if rm is not None and on_mount(path, rm):
+            placed.append((cat, path, real_mounts[rm]))
+    sizes = run_du([path for _, path, _ in placed])
+    own = {path for _, path, _ in placed}
+    for cat, path, m in placed:
+        if path not in sizes:
             continue
-        m = real_mounts[m]
         c = result[m]["cats"].setdefault(cat, {"bytes": 0, "paths": [], "top": []})
         c["bytes"] += sizes[path]
         c["paths"].append({"path": unp(path), "bytes": sizes[path]})
         prefix = path.rstrip("/") + "/"
         for sub, b in sizes.items():
-            if sub.startswith(prefix) and "/" not in sub[len(prefix):] and b > 0:
+            # a subfolder that is a category folder itself (/var/log inside /var) is counted, and listed, there
+            if sub.startswith(prefix) and "/" not in sub[len(prefix):] and b > 0 and sub not in own:
                 c["top"].append({"path": unp(sub), "bytes": b})
     for m, r in result.items():
         cats = []
@@ -397,8 +464,9 @@ def scan(mlist, t=None):
 def main(argv):
     mlist = mounts()
     record_history(mlist)
-    last = read_json(USAGE, {}).get("scanned") or 0
-    if "--scan" in argv or now() - int(last) >= SCAN_EVERY:
+    last = read_json(USAGE, {}).get("scanned")
+    last = last if isinstance(last, int) and last <= now() + SKEW else 0   # from the future: the clock was wrong
+    if "--scan" in argv or now() - last >= SCAN_EVERY:
         scan(mlist)
     return 0
 

@@ -1,5 +1,84 @@
 # Changelog
 
+## [sheergood-26] (Dec 1 2026)
+
+### Security
+- The panel could start an app as root: `panel-systemctl` accepted template units such as
+  `autobrr@root`, and most swizzin templates run as `User=%i`. It now refuses an instance that is a
+  system account (uid outside 1000-60000, or a number), plus `debug-shell` and `autovt@`.
+- The update check ran, as root, programs a user can change (`~/bin/filebrowser`, and
+  `/opt/navidrome`, which its installer gives to the master user). A program is now run as the one
+  user who can change it, as nobody when several can, and as root only when nobody else can.
+- Roll back, and the restore after a failed upgrade, could be made to delete another user's files: an
+  item that didn't exist when the copy was taken was removed through a symlinked settings folder. The
+  whole path is now checked without following symlinks, and only its single owner's files are touched.
+- FileBrowser Quantum's private socket was open to every user on the server (they're all in
+  `www-data`): passwords could be tried without nginx or fail2ban seeing them, and on older setups
+  (config 2 and 3) anyone could sign in as the master. Only nginx's user can now connect (its own
+  `fbquantum-sock` group, and Quantum trusts only that uid). Config version 5.
+- FileBrowser Quantum's upgrade and update kept their rollback copies at fixed names in `/tmp`, which
+  a user could plant; they now use a private folder made for each run, and only restore what that run
+  copied.
+- Disk-usage scan: a user's download or settings folder counts only when it's in that user's home or
+  owned by them, so a symlink or client setting can't make root measure, and show, other users' folders.
+- SMART files (they include serial numbers) are no longer world-readable: 0640 root:swizzin.
+
+### Fixed
+- **Bare-IP block:** applied only when the server has a domain, and never to LAN, Tailscale/CGNAT,
+  link-local or private IPv6 addresses. Servers without a domain, or reached by their LAN address, get
+  the panel and apps back on the next `box update`. Let's Encrypt setup applies the rule right away.
+- **fail2ban:**
+  - the scanner jail only counts well-known attack paths at the root of the site; files named `.env`
+    or `.git` in Nextcloud, File Browser or Quantum no longer get a household banned, PROPFIND is
+    ignored, and Outlook's autodiscover isn't treated as an attack;
+  - the web jails keep the admin's own `ignoreip` from `jail.local`;
+  - fail2ban keeps 8 days of ban history (`fail2ban.d/swizzin-panel.conf`; your `fail2ban.local`
+    still wins), so the Security card's "7 days" really covers 7 days.
+- **Allowed Hosts:** set on Sonarr, Radarr, Prowlarr and Lidarr only when they listen on localhost.
+  Apps you reach directly (BindAddress `*` or a LAN IP, a remote Overseerr) have swizzin's list taken
+  out again, and Lidarr's install without nginx no longer writes it.
+- **App updates in the panel:**
+  - the update check leaves an app alone while its upgrade or rollback runs, so it can't undo a
+    rollback or delete the Roll back copy;
+  - a panel upgrade is no longer also logged as "Updated outside the panel", and history records the
+    version actually installed, even when the check after it fails;
+  - an update isn't started when there's no room for a full copy of the app's data (the message says
+    how much to free), so a failed upgrade can't put the old program on migrated data;
+  - an upgrade that installs nothing new is recorded as unchanged and keeps the existing Roll back copy;
+  - rolling back Sonarr, Radarr, Prowlarr or Lidarr removes the newer version's `-wal`/`-shm`, so it
+    isn't replayed into the restored database; FileBrowser Quantum's upgrade stops it before copying
+    and restores its database together with its WAL;
+  - Hold and Release report failures (exit 1 with the reason) instead of a bare exit or a false
+    "released"; the rollback copy's `meta.json` is written atomically.
+- **Panel:** a panel update that doesn't start is rolled back with its Python packages, and that
+  version isn't tried again until a newer one is out. `box update` brings the background jobs' unit
+  files up to date on existing servers, without changing which ones you turned off.
+- **FileBrowser Quantum:** `box update` migrates older setups even on servers without the panel
+  (`scripts/update/fbquantum.sh`).
+- **Collectors:**
+  - the disk-usage scan only counts folders on the filesystem it reports: a library on a mergerfs pool
+    or rclone remote no longer shows as "Media" on the root disk, and root no longer runs `du` there;
+  - a disk that isn't mounted for a run keeps its 90-day history;
+  - disk and temperature history recover after the clock was once far ahead: roll-ups, samples and
+    rescans resume, and `recent.jsonl` is always trimmed to 48 hours;
+  - a sensor keeps its own crit/max limit once the reading passes it (also "Hottest core"), instead of
+    falling back to a higher default;
+  - a category folder inside another one (`/var/log` in `/var`) isn't listed twice;
+  - every `smartctl` call has a time limit, and the SMART job 20 minutes, so a dying disk can't stop
+    drive updates; disks behind two RAID controllers get one file each (`hw-<controller>-<type>-<n>.json`).
+- **upstream-sync:** `master` and `custom` move together in one atomic push, to the exact commit CI
+  and os-check tested.
+
+### Tested
+- New: `test-smart-collect.sh` (hangs, two controllers, file modes) and `test-panel-rollback.sh`
+  (packages back, failed commit remembered).
+- Extended, each with cases that fail on the old code: `test-upgrade-lib.py` (symlink deletion trick,
+  job lock, no space, no-op, journals), `test-upgrade-run.sh`, `test-panel-updates.py` (runs as the
+  owner), `test-disk-collect.py`, `test-sensors-collect.py`, `test-bare-ip.sh`, `test-fail2ban.sh`,
+  `test-servarr-hosts.sh`, `test-sensors-setup.sh`, `test-upstream-merge.sh`, `test-fbquantum.sh`
+  (socket access, nginx reload, v4 to v5 migration, rollback with WAL), and the `panel-systemctl` cases
+  in fork CI.
+
 ## [sheergood-25] (Nov 29 2026)
 
 ### Fixed

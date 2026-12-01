@@ -39,7 +39,8 @@ Licensed under GPL-3.0 like upstream; every change is listed in `CHANGELOG.md` u
    - apps are untouched: the fork changes nothing outside the panel
    - SMART / fail2ban / vnstat setup can fail without stopping the update
    - the panel is backed up before switching to the fork, health-checked after every upgrade and
-     **rolled back automatically** if it doesn't come up; the old UI stays at `/classic`
+     **rolled back automatically** if it doesn't come up (code and Python packages; that panel
+     version isn't tried again until a newer one is out); the old UI stays at `/classic`
    - CI runs on every push, so a broken script or panel never lands on `master` unnoticed
 
 ## Upstream updates: how the original project's changes reach your servers
@@ -90,8 +91,9 @@ upstream commit ──(7 days old?)──► merge into upstream-sync ──► 
    (or Actions → upstream-sync → Run workflow → approve). To decline, do nothing. It keeps
    waiting, and the issue is only updated when upstream adds more.
 5. **Promote, with a rollback point.** The current `master` is tagged `pre-sync-<date>-<commit>`.
-   Then `master` and `custom` are fast-forwarded; this is never forced, so a branch that moved
-   meanwhile is left alone and reported. The result is tagged `sync-<date>-<commit>`. Servers
+   Then `master` and `custom` are fast-forwarded together, in one atomic push, to the exact commit
+   CI tested; this is never forced, and if either branch moved meanwhile, neither is moved and it's
+   reported. The result is tagged `sync-<date>-<commit>`. Servers
    get it on their next `box update`, which you start yourself, and which still has the panel's
    own health check and rollback.
 

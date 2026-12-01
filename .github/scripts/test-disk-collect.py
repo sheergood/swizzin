@@ -5,13 +5,19 @@
 #   - a library folder inside a download folder counts as a library, app settings inside a home folder as
 #     apps, each once
 #   - a config pointing at / or a symlinked config can't make it count the wrong thing
-#   - history keeps one sample per ~2 hours and drops samples older than 90 days
-# Run: python3 .github/scripts/test-disk-collect.py   (no root needed)
+#   - a folder on a filesystem the panel doesn't list (mergerfs, rclone) is never read or counted (a real
+#     tmpfs mount when run as root, a faked device number otherwise)
+#   - a user's settings or a symlink in their home can't make it measure another user's folders
+#   - a category folder inside another (/var/log in /var) isn't listed among the outer one's biggest folders
+#   - history keeps one sample per ~2 hours, drops samples older than 90 days, keeps the history of a disk
+#     that isn't mounted this time, and gets over a sample written with the clock in the future
+# Run: python3 .github/scripts/test-disk-collect.py   (no root needed; as root it also mounts a tmpfs)
 import importlib.machinery
 import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -161,6 +167,113 @@ class Collect(unittest.TestCase):
         pts = self.lib.record_history(["/"], t + 2 * 3600)["/"]
         self.assertEqual(len(pts), 3)
         self.assertEqual(pts[-1][1:], [self.used, 10 * self.used, 9 * self.used])
+
+    def test_history_of_a_missing_disk_is_kept(self):
+        t = int(time.time())
+        hist = os.path.join(self.base, "disk-history.json")
+        os.makedirs(self.base, exist_ok=True)
+        with open(hist, "w") as f:
+            json.dump({"mounts": {"/": [[t - 3 * 3600, 5, 10, 5]], "/mnt/usb": [[t - 5 * 86400, 1, 2, 1]],
+                                  "/mnt/gone": [[t - 95 * 86400, 1, 2, 1]]}}, f)
+        out = self.lib.record_history(["/"], t)                            # /mnt/usb didn't mount this time
+        self.assertEqual(out["/mnt/usb"], [[t - 5 * 86400, 1, 2, 1]])
+        self.assertNotIn("/mnt/gone", out)                                 # nothing left within 90 days
+        out = self.lib.record_history([], t + 3 * 3600)                    # /proc/mounts unreadable
+        self.assertEqual(sorted(out), ["/", "/mnt/usb"])
+        self.assertEqual(len(out["/"]), 2)
+        out = self.lib.record_history(["/"], t + 86 * 86400)               # ages out like any other sample
+        self.assertNotIn("/mnt/usb", out)
+
+    def test_history_after_the_clock_was_in_the_future(self):
+        t = int(time.time())
+        hist = os.path.join(self.base, "disk-history.json")
+        os.makedirs(self.base, exist_ok=True)
+        with open(hist, "w") as f:
+            json.dump({"mounts": {"/": [[t - 3 * 3600, 5, 10, 5], [t + 400 * 86400, 5, 10, 5]]}}, f)
+        pts = self.lib.record_history(["/"], t)["/"]
+        self.assertEqual([p[0] for p in pts], [t - 3 * 3600, t])
+        pts = self.lib.record_history(["/"], t + 2 * 3600)["/"]
+        self.assertEqual(len(pts), 3)
+
+    def test_scan_time_in_the_future_rescans(self):
+        os.makedirs(self.base, exist_ok=True)
+        with open(os.path.join(self.base, "disk-usage.json"), "w") as f:
+            json.dump({"scanned": int(time.time()) + 400 * 86400}, f)
+        self.lib.main([])
+        with open(os.path.join(self.base, "disk-usage.json")) as f:
+            self.assertLessEqual(json.load(f)["scanned"], int(time.time()))
+
+    def test_category_folder_not_in_another_ones_top_list(self):
+        c = self.cats(self.lib.scan(["/"]))
+        self.assertNotIn("/var/log", [x["path"] for x in c["system"]["top"]])
+        self.assertIn("/var/lib", [x["path"] for x in c["system"]["top"]])
+        self.assertLessEqual(sum(x["bytes"] for x in c["system"]["top"]), c["system"]["bytes"])
+        self.assertNotIn("/home/u/torrents/qbittorrent/lib", [x["path"] for x in c["downloads"]["top"]])
+
+    # ---- folders on a filesystem the panel doesn't list
+    def pool(self):
+        put(self.F("/mnt/pool/tv/show.mkv"), 256)
+        self.lib.media_dirs = lambda: ["/home/u/media", "/home/u/torrents/qbittorrent/lib", "/mnt/pool/tv"]
+        seen = []
+        real_du = self.lib.run_du
+        self.lib.run_du = lambda paths: seen.extend(paths) or real_du(paths)
+        return seen
+
+    def check_pool_left_out(self, seen):
+        c = self.cats(self.lib.scan(["/"]))
+        self.assertNotIn("/mnt/pool/tv", [x["path"] for x in c["media"]["paths"]])
+        self.assertFalse([x for x in seen if "/mnt/pool" in x], "du never reads the other filesystem")
+        self.assertEqual(sum(x["bytes"] for x in self.lib.scan(["/"])["mounts"]["/"]["cats"]), self.counted)
+
+    def test_other_filesystem_left_out(self):
+        seen = self.pool()
+        pool, real_dev = self.F("/mnt/pool"), self.lib.dev_of
+        self.lib.dev_of = lambda path: 4242 if path.startswith(pool) else real_dev(path)
+        self.check_pool_left_out(seen)
+
+    @unittest.skipUnless(os.geteuid() == 0, "mounting a tmpfs needs root")
+    def test_other_filesystem_left_out_real_mount(self):
+        seen = self.pool()
+        os.makedirs(self.F("/mnt/fuse"))
+        if subprocess.run(["mount", "-t", "tmpfs", "-o", "size=8m", "swz-test", self.F("/mnt/fuse")]).returncode:
+            self.skipTest("can't mount a tmpfs here")
+        self.addCleanup(subprocess.run, ["umount", self.F("/mnt/fuse")])
+        put(self.F("/mnt/fuse/tv/show.mkv"), 512)
+        self.lib.media_dirs = lambda: ["/home/u/media", "/home/u/torrents/qbittorrent/lib", "/mnt/fuse/tv"]
+        c = self.cats(self.lib.scan(["/"]))
+        self.assertNotIn("/mnt/fuse/tv", [x["path"] for x in c["media"]["paths"]])
+        self.assertFalse([x for x in seen if "/mnt/fuse" in x], "du never reads the other filesystem")
+
+    # ---- another user's folders
+    def test_other_users_folders_refused(self):
+        F = self.F
+        put(F("/home/other/private/secret-show/ep.mkv"), 32)
+        put(F("/root/x/key.bin"), 16)
+        os.symlink(F("/home/other/private"), F("/home/u/Downloads"))      # the symlink trick
+        os.symlink(F("/root/x"), F("/home/u/.local"))
+        with open(F("/home/u/.config/qBittorrent/qBittorrent.conf"), "a") as f:
+            f.write("Session\\TempPath=/root/x\nDownloads\\TempPath=/home/other/private/secret-show\n")
+        self.lib.uid_of = lambda u: 54321                                  # owns none of these
+        out = self.lib.scan(["/"])
+        c = self.cats(out)
+        for key in ("downloads", "apps"):
+            shown = [x["path"] for x in c[key]["paths"] + c[key]["top"]]
+            self.assertFalse([x for x in shown if x.startswith(("/home/other", "/root"))], (key, shown))
+        self.assertNotIn("/home/other/private", json.dumps(out))
+        self.assertIn("/home/u/dl2", [x["path"] for x in c["downloads"]["paths"]])   # their own still counts
+
+    def test_folder_the_user_owns_outside_home(self):
+        put(self.F("/mnt/data/downloads/a.mkv"), 64)
+        with open(self.F("/home/u/.config/qBittorrent/qBittorrent.conf"), "a") as f:
+            f.write("Session\\TempPath=/mnt/data/downloads\n")
+        self.lib.uid_of = lambda u: os.getuid() or 54321
+        if os.getuid() == 0:
+            os.chown(self.F("/mnt/data/downloads"), 54321, 54321)
+        c = self.cats(self.lib.scan(["/"]))
+        self.assertIn("/mnt/data/downloads", [x["path"] for x in c["downloads"]["paths"]])
+        self.lib.uid_of = lambda u: 54322
+        c = self.cats(self.lib.scan(["/"]))
+        self.assertNotIn("/mnt/data/downloads", [x["path"] for x in c["downloads"]["paths"]])
 
 
 if __name__ == "__main__":

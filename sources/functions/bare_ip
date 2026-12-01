@@ -1,10 +1,16 @@
 #!/bin/bash
-# Requests to the server's bare IP address (http://203.0.113.7/, https://[2001:db8::7]/) get no
-# answer: nginx closes the connection (444). Every domain is unaffected, however many there are,
-# because only the address form of the name is matched. Loopback (127.0.0.1, ::1) keeps working
-# for the server's own tools. Ping and SSH aren't nginx, so they're unaffected too.
-# Applies to every server block of swizzin's default site (/etc/nginx/sites-enabled/default), which is
-# where bare-IP requests land, whether its server_name is "_" or your domain (Let's Encrypt setup).
+# On a server reached by a domain, requests to its public IP address (http://203.0.113.7/,
+# https://[2001:db8::7]/) get no answer: nginx closes the connection (444), so bots scanning IP
+# ranges never see a page or a login. Every domain is unaffected, however many there are, because
+# only the address form of the name is matched. Ping and SSH aren't nginx, so they're unaffected too.
+#
+# The rule is active only when swizzin's default site (/etc/nginx/sites-enabled/default) has a real
+# domain, i.e. a server_name other than "_" (swizzin's Let's Encrypt setup writes the domain there).
+# A server without a domain is reached by its IP, so there the snippet holds only a comment.
+# Private and special addresses are never blocked, even with a domain: loopback (127/8, ::1), LAN
+# (10/8, 172.16/12, 192.168/16), CGNAT/Tailscale (100.64/10), link-local (169.254/16, fe80::/10)
+# and IPv6 unique local (fc00::/7).
+# Applies to every server block of the default site, which is where bare-IP requests land.
 #
 # To allow bare-IP access again:  touch /etc/nginx/snippets/swizzin-bare-ip.allow  then  box update
 # Nothing is changed unless nginx accepts the new config; otherwise the previous files come back.
@@ -15,15 +21,35 @@ BARE_IP_ALLOW=/etc/nginx/snippets/swizzin-bare-ip.allow
 BARE_IP_SITE=/etc/nginx/sites-enabled/default
 BARE_IP_INCLUDE="include ${BARE_IP_SNIPPET};"
 
-# the snippet's content: the rule, or (opted out) only a comment
+# 0 when the default site has a real domain: a server_name other than "_" that isn't an IP address
+# or localhost. Without one the server is reached by its IP, which must keep working.
+bare_ip_has_domain() {
+    local site=${1:-$BARE_IP_SITE} name
+    [[ -f $site ]] || return 1
+    while read -r name; do
+        case ${name,,} in
+            '' | _ | localhost | *:* | *\[*) continue ;; # catch-all, loopback, IPv6
+        esac
+        [[ $name =~ ^[0-9.]+$ ]] && continue # IPv4
+        return 0
+    done < <(sed -nE 's/^\s*server_name\s+([^;]+);.*/\1/p' "$site" | tr -s ' \t' '\n\n')
+    return 1
+}
+
+# the snippet's content: the rule, or (no domain, or opted out) only a comment
 bare_ip_snippet() {
     echo "# managed by swizzin (sources/functions/bare_ip); rewritten by box update."
-    echo "# Requests made to the server's bare IP address get no answer; domains and loopback work."
+    echo "# With a domain, requests made to the server's public IP address get no answer;"
+    echo "# domains, loopback and private/LAN/CGNAT addresses keep working."
     echo "# To allow bare-IP access: touch ${BARE_IP_ALLOW} && box update"
     if [[ -f $BARE_IP_ALLOW ]]; then
         echo "# (allowed: ${BARE_IP_ALLOW} exists)"
+    elif ! bare_ip_has_domain "$BARE_IP_SITE"; then
+        echo "# (allowed: ${BARE_IP_SITE} has no domain, only server_name _; the server is reached by its IP)"
     else
-        echo 'if ($host ~* "^(?:(?!127\.)[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[(?!::1\])[0-9a-f:.]+\])$") { return 444; }'
+        # IPv4 not in 127/8, 10/8, 192.168/16, 169.254/16, 172.16/12, 100.64/10; bracketed IPv6 not ::1,
+        # fc00::/7 (first group fcXX/fdXX) or fe80::/10 (fe8X-febX). nginx's $host has no port.
+        echo 'if ($host ~* "^(?:(?!(?:127|10)\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[(?!::1\]|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)[0-9a-f:.]+\])$") { return 444; }'
     fi
 }
 
@@ -79,8 +105,10 @@ bare_ip_apply() {
         systemctl reload nginx > /dev/null 2>&1 || true
         if [[ -f $BARE_IP_ALLOW ]]; then
             echo_info "nginx: bare-IP access is allowed (${BARE_IP_ALLOW})"
+        elif ! bare_ip_has_domain "$BARE_IP_SITE"; then
+            echo_info "nginx: bare-IP access is allowed (no domain set up, the server is reached by its IP)"
         else
-            echo_info "nginx: requests to the server's bare IP address now get no answer (domains unaffected)"
+            echo_info "nginx: requests to the server's public IP address now get no answer (domains and LAN addresses unaffected)"
         fi
     else
         echo_warn "nginx refused the bare-IP rule; kept the previous config"

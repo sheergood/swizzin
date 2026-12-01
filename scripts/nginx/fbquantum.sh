@@ -6,6 +6,9 @@
 #shellcheck source=sources/functions/fbquantum
 . /etc/swizzin/sources/functions/fbquantum
 
+# nginx's user must be in the socket's group (the callers reload nginx so its workers pick it up)
+fbquantum_socket_group || echo_warn "Couldn't give nginx access to FileBrowser Quantum's socket (group ${FBQ_SOCK_GROUP})"
+
 # Like the original File Browser: no swizzin login in front, Quantum shows its own login page.
 #
 # One catch: the dashboard keeps you signed in with a login the browser saves and sends with every
