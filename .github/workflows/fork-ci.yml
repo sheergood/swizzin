@@ -147,6 +147,10 @@ jobs:
         run: |
           python3 -m pyflakes scripts/panel-disk-collect .github/scripts/test-disk-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-disk-collect .github/scripts/test-disk-collect.py; }
           python3 .github/scripts/test-disk-collect.py
+      - name: host info (memory modules and the board's slot count)
+        run: |
+          python3 -m pyflakes scripts/panel-host-collect .github/scripts/test-host-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-host-collect .github/scripts/test-host-collect.py; }
+          python3 .github/scripts/test-host-collect.py
       - name: temperature history (DH67BL board chips, Dell/HPE/Supermicro controllers, hourly maths, driver probe)
         run: |
           python3 -m pyflakes scripts/panel-sensors-collect .github/scripts/test-sensors-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-sensors-collect .github/scripts/test-sensors-collect.py; }
