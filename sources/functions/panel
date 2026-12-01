@@ -779,7 +779,7 @@ function panel_use_fork_remote() {
 # The file is checked with visudo before it replaces the current one, so sudo can never be broken.
 panel_sudoers() {
     local wrapper=/etc/swizzin/scripts/panel-systemctl upgrade=/etc/swizzin/scripts/panel-upgrade tmp upg="" upg_alias=""
-    local name alias helper
+    local name alias helper why
     tmp=$(mktemp /etc/sudoers.d/.panel.XXXXXX) || return 1
     if [[ -f $wrapper ]] && grep -q "panel-systemctl" /opt/swizzin/core/util.py 2> /dev/null; then
         chown root:root "$wrapper"
@@ -842,9 +842,9 @@ swizzin     ALL = (ALL) NOPASSWD: CMNDS, SYSDCMNDS
 EOSUD
     fi
     chmod 440 "$tmp"
-    if ! visudo -cqf "$tmp" > /dev/null 2>&1; then
+    if ! why=$(visudo -cf "$tmp" 2>&1); then
         rm -f "$tmp"
-        echo_warn "Panel sudo rules failed validation; kept the current ones"
+        echo_warn "Panel sudo rules failed validation; kept the current ones (${why//$'\n'/ })"
         return 1
     fi
     if cmp -s "$tmp" /etc/sudoers.d/panel; then
