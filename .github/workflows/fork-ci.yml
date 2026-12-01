@@ -126,8 +126,9 @@ jobs:
           sudo bash .github/scripts/test-upgrade-run.sh
 
   fbquantum:
-    # runs the newest stable FileBrowser Quantum with the config swizzin writes and checks single
-    # sign-on, file permissions, sharing and that it only listens on its private socket
+    # runs the newest stable FileBrowser Quantum with the config swizzin writes and checks its login,
+    # file permissions, sharing, that only nginx can open its private socket, and box upgrade's
+    # migration and rollback
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
