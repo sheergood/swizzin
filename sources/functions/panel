@@ -11,12 +11,17 @@ function panel_git() {
     sudo -u swizzin git -C /opt/swizzin "$@"
 }
 
-# Install smartmontools and a root timer that feeds SMART data to the glass dashboard.
-function panel_smart_setup() {
-    apt_install smartmontools
-    mkdir -p /var/lib/swizzin/smart
+# Where the panel extras' unit files live (CI points it elsewhere).
+PANEL_UNIT_DIR=${PANEL_UNIT_DIR:-/etc/systemd/system}
+# The panel extras: swizzin-<name>.service (a oneshot collector) run by swizzin-<name>.timer.
+PANEL_EXTRAS=(smart disk sensors f2b host updates)
 
-    cat > /etc/systemd/system/swizzin-smart.service << 'EOSVC'
+# Prints the unit file of panel extra $1 ($2 = service or timer). Setup and box update both write
+# exactly this, so a change here reaches every server that has the extra on its next box update.
+function panel_extra_unit() {
+    case $1.$2 in
+        smart.service)
+            cat << 'EOUNIT'
 [Unit]
 Description=swizzin panel SMART collector
 Documentation=https://github.com/sheergood/swizzin
@@ -25,10 +30,13 @@ Documentation=https://github.com/sheergood/swizzin
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
+# a hung smartctl must not stop every later SMART update
+TimeoutStartSec=20min
 ExecStart=/bin/bash /etc/swizzin/scripts/panel-smart-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-smart.timer << 'EOTMR'
+EOUNIT
+            ;;
+        smart.timer)
+            cat << 'EOUNIT'
 [Unit]
 Description=Refresh SMART data for the swizzin panel every 10 minutes
 
@@ -39,17 +47,66 @@ RandomizedDelaySec=30s
 
 [Install]
 WantedBy=timers.target
-EOTMR
+EOUNIT
+            ;;
+        disk.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel disk history and usage scan
+Documentation=https://github.com/sheergood/swizzin
 
-    systemctl daemon-reload
-    systemctl enable -q --now swizzin-smart.timer >> ${log} 2>&1
-    systemctl start swizzin-smart.service >> ${log} 2>&1 || true
-}
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-disk-collect
+EOUNIT
+            ;;
+        disk.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Disk history and usage for the swizzin panel, every 3 hours
 
-# Root timer that snapshots fail2ban jail status and recent bans for the dashboard's Security card.
-function panel_f2b_setup() {
-    mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-f2b.service << 'EOSVC'
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=3h
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        sensors.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel temperature history
+Documentation=https://github.com/sheergood/swizzin
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=90
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect
+EOUNIT
+            ;;
+        sensors.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Temperatures for the swizzin panel, every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        f2b.service)
+            cat << 'EOUNIT'
 [Unit]
 Description=swizzin panel fail2ban snapshot
 Documentation=https://github.com/sheergood/swizzin
@@ -59,9 +116,10 @@ After=fail2ban.service
 Type=oneshot
 Nice=10
 ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-f2b-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-f2b.timer << 'EOTMR'
+EOUNIT
+            ;;
+        f2b.timer)
+            cat << 'EOUNIT'
 [Unit]
 Description=Refresh fail2ban data for the swizzin panel every 2 minutes
 
@@ -71,7 +129,119 @@ OnUnitActiveSec=2min
 
 [Install]
 WantedBy=timers.target
-EOTMR
+EOUNIT
+            ;;
+        host.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel host info snapshot
+Documentation=https://github.com/sheergood/swizzin
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-host-collect
+EOUNIT
+            ;;
+        host.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Refresh host info for the swizzin panel hourly
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        updates.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel app update check
+Documentation=https://github.com/sheergood/swizzin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+TimeoutStartSec=300
+ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-updates-check
+EOUNIT
+            ;;
+        updates.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Check for app updates for the swizzin panel every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Writes text $2 to file $1 unless it already holds exactly that. 0 = written.
+function _panel_write_if_changed() {
+    [[ -f $1 && $(cat "$1") == "$2" ]] && return 1
+    printf '%s\n' "$2" > "$1"
+}
+
+# Writes both unit files of panel extra $1. 0 = one of them changed.
+function panel_extra_write_units() {
+    local kind rc=1
+    for kind in service timer; do
+        _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$1.$kind" "$(panel_extra_unit "$1" "$kind")" && rc=0
+    done
+    return $rc
+}
+
+# box update: the extras that are installed get swizzin's current unit files when they differ. Only the
+# unit files: no packages, no first scans, and a timer's enabled/disabled state stays as the admin left
+# it (a running timer is restarted so a new schedule applies; a stopped one stays stopped).
+function panel_extras_refresh() {
+    local name updated=() timers=()
+    for name in "${PANEL_EXTRAS[@]}"; do
+        [[ -f $PANEL_UNIT_DIR/swizzin-$name.timer ]] || continue
+        _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$name.service" "$(panel_extra_unit "$name" service)" && updated+=("$name")
+        if _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$name.timer" "$(panel_extra_unit "$name" timer)"; then
+            timers+=("$name")
+            [[ " ${updated[*]} " == *" $name "* ]] || updated+=("$name")
+        fi
+    done
+    ((${#updated[@]})) || return 0
+    systemctl daemon-reload
+    for name in "${timers[@]}"; do
+        systemctl try-restart "swizzin-$name.timer" > /dev/null 2>&1 || true
+    done
+    echo_info "Updated the panel's background jobs: ${updated[*]}"
+}
+
+# Install smartmontools and a root timer that feeds SMART data to the glass dashboard.
+function panel_smart_setup() {
+    apt_install smartmontools
+    mkdir -p /var/lib/swizzin/smart
+
+    panel_extra_write_units smart || true
+
+    systemctl daemon-reload
+    systemctl enable -q --now swizzin-smart.timer >> ${log} 2>&1
+    systemctl start swizzin-smart.service >> ${log} 2>&1 || true
+}
+
+# Root timer that snapshots fail2ban jail status and recent bans for the dashboard's Security card.
+function panel_f2b_setup() {
+    mkdir -p /var/lib/swizzin
+    panel_extra_write_units f2b || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-f2b.timer >> ${log} 2>&1
@@ -89,31 +259,7 @@ function panel_f2b_remove() {
 # du runs at the lowest CPU and disk priority so torrents and streams don't notice it.
 function panel_disk_setup() {
     mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-disk.service << 'EOSVC'
-[Unit]
-Description=swizzin panel disk history and usage scan
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=oneshot
-Nice=19
-IOSchedulingClass=idle
-TimeoutStartSec=1h
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-disk-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-disk.timer << 'EOTMR'
-[Unit]
-Description=Disk history and usage for the swizzin panel, every 3 hours
-
-[Timer]
-OnBootSec=15min
-OnUnitActiveSec=3h
-RandomizedDelaySec=10min
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units disk || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-disk.timer >> ${log} 2>&1
@@ -137,31 +283,7 @@ function panel_disk_remove() {
 # can leave the server without temperature history.
 function panel_sensors_setup() {
     mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-sensors.service << 'EOSVC'
-[Unit]
-Description=swizzin panel temperature history
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=oneshot
-Nice=19
-IOSchedulingClass=idle
-TimeoutStartSec=90
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-sensors-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-sensors.timer << 'EOTMR'
-[Unit]
-Description=Temperatures for the swizzin panel, every 2 minutes
-
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=2min
-AccuracySec=10s
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units sensors || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-sensors.timer >> ${log} 2>&1
@@ -212,28 +334,7 @@ function panel_sensors_remove() {
 function panel_host_setup() {
     mkdir -p /var/lib/swizzin
     command -v dmidecode > /dev/null 2>&1 || apt_install dmidecode
-    cat > /etc/systemd/system/swizzin-host.service << 'EOSVC'
-[Unit]
-Description=swizzin panel host info snapshot
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=oneshot
-Nice=10
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-host-collect
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-host.timer << 'EOTMR'
-[Unit]
-Description=Refresh host info for the swizzin panel hourly
-
-[Timer]
-OnBootSec=1min
-OnUnitActiveSec=1h
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units host || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-host.timer >> ${log} 2>&1
@@ -252,33 +353,7 @@ function panel_host_remove() {
 # started from the panel go through panel-upgrade (see panel_sudoers). Checking installs nothing.
 function panel_updates_setup() {
     mkdir -p /var/lib/swizzin
-    cat > /etc/systemd/system/swizzin-updates.service << 'EOSVC'
-[Unit]
-Description=swizzin panel app update check
-Documentation=https://github.com/sheergood/swizzin
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-Nice=10
-TimeoutStartSec=300
-ExecStart=/usr/bin/python3 /etc/swizzin/scripts/panel-updates-check
-EOSVC
-
-    cat > /etc/systemd/system/swizzin-updates.timer << 'EOTMR'
-[Unit]
-Description=Check for app updates for the swizzin panel every 6 hours
-
-[Timer]
-OnBootSec=10min
-OnUnitActiveSec=6h
-RandomizedDelaySec=10min
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOTMR
+    panel_extra_write_units updates || true
 
     systemctl daemon-reload
     systemctl enable -q --now swizzin-updates.timer >> ${log} 2>&1
