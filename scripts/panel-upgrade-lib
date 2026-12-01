@@ -1038,11 +1038,40 @@ def arr_api(app, conf, path, body=None, timeout=10):
         return json.loads(r.read().decode("utf-8", "replace") or "null")
 
 
-def arr_version(app, conf, timeout=5):
+def arr_status(app, conf, timeout=5):
+    """The app's /system/status ({} when it answers with something odd), None while it doesn't answer."""
     try:
-        return (arr_api(app, conf, "system/status", timeout=timeout) or {}).get("version")
+        st = arr_api(app, conf, "system/status", timeout=timeout)
     except (urllib.error.URLError, OSError, ValueError):
         return None
+    return st if isinstance(st, dict) else {}
+
+
+def arr_version(app, conf, timeout=5):
+    return (arr_status(app, conf, timeout) or {}).get("version")
+
+
+def arr_updater_running(app):
+    """Whether the app's own updater (Sonarr.Update, Radarr.Update...) is running: it replaces the program
+    after the update command has already finished, then starts the app again."""
+    want = ARR_APPS[app][1].lower() + ".update"
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return False
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/{}/cmdline".format(pid), "rb") as f:
+                args = f.read(4096).split(b"\0")[:2]
+        except OSError:
+            continue
+        for a in args:
+            b = os.path.basename(a.decode("utf-8", "replace")).lower()
+            if b == want or b in (want + ".dll", want + ".exe"):
+                return True
+    return False
 
 
 def vt(v):
@@ -1051,6 +1080,8 @@ def vt(v):
 
 ARR_TIMEOUT = int(os.environ.get("SWZ_ARR_TIMEOUT", 15 * 60))
 ARR_POLL = float(os.environ.get("SWZ_ARR_POLL", 5))
+ARR_IDLE = 180      # the update command finished, the app never restarted and no updater ran this long: nothing installed
+ARR_GRACE = 30      # the app restarted on its old version with no updater running this long: the update failed
 
 
 def arr_update(app, major=False):
@@ -1060,7 +1091,8 @@ def arr_update(app, major=False):
     name = ARR_APPS[app][1]
     if not conf:
         return 1, "The panel doesn't have {}'s API details yet".format(name), None, None
-    cur = arr_version(app, conf, timeout=10)
+    st0 = arr_status(app, conf, timeout=10) or {}
+    cur = st0.get("version")
     if not cur:
         return 1, "{} isn't answering".format(name), None, None
     try:
@@ -1085,31 +1117,75 @@ def arr_update(app, major=False):
         return 1, "{} isn't answering".format(name), cur, None
     cid = c.get("id") if isinstance(c.get("id"), int) else None
     say("== asked {} {} to install {}{}".format(name, cur, want, " (major version, confirmed)" if body.get("installMajorUpdate") else ""))
+    # Servarr marks the update command completed as soon as it has started its separate updater, which
+    # then stops the app, replaces the program and starts it again: that can take minutes on a slow
+    # server. So "completed" alone says nothing; what counts is the version the app runs once it has
+    # restarted (its start time changed, or it went away and came back when it doesn't say when it
+    # started, or the command is gone: commands don't outlive a restart) and its updater has finished.
     start = time.time()
-    seen_down = False
+    started_at = st0.get("startTime")
+    seen_down = restarted = cmd_gone = False
+    done_at = None          # when the command was seen completed
+    idle_since = None       # since when the app has been up on its old version with no updater running
+    failure = note = ""     # what Servarr said: the command's error, its last message
     while time.time() - start < ARR_TIMEOUT:
         time.sleep(ARR_POLL)
-        ver = arr_version(app, conf, timeout=4)
-        if not ver:
+        st = arr_status(app, conf, timeout=4)
+        if st is None:
             if not seen_down:
                 say("== {} is restarting".format(name))
             seen_down = True
+            idle_since = None
             continue
-        if vt(ver) > vt(cur):
+        ver = st.get("version")
+        if ver and vt(ver) > vt(cur):
             say("== {} is running {}".format(name, ver))
             return 0, "Updated to {}".format(ver), cur, ver
-        if cid:
+        was_restarted = restarted
+        if started_at and st.get("startTime"):
+            restarted = restarted or st.get("startTime") != started_at
+        elif seen_down:
+            restarted = True
+        if cid and not cmd_gone:
             try:
-                st = arr_api(app, conf, "command/{}".format(cid), timeout=4) or {}
+                cs = arr_api(app, conf, "command/{}".format(cid), timeout=4)
+            except urllib.error.HTTPError as e:
+                cs = None
+                if e.code == 404:
+                    cmd_gone = restarted = True
             except (urllib.error.URLError, OSError, ValueError):
-                st = {}
-            status = str(st.get("status", "")).lower()
-            if status in ("failed", "aborted", "cancelled", "orphaned"):
-                msg = _clean(st.get("exception") or st.get("message") or "{}'s updater reported a failure".format(name))
-                return 1, msg, cur, None
-            if status == "completed" and time.time() - start > 120:
-                msg = _clean(st.get("message")) or "{} finished without installing the update".format(name)
-                return 100, msg, cur, cur
+                cs = None
+            if isinstance(cs, dict):
+                status = str(cs.get("status", "")).lower()
+                note = _clean(cs.get("message"))
+                failure = _clean(cs.get("exception")) or failure
+                if status in ("failed", "aborted", "cancelled", "orphaned"):
+                    return 1, failure or note or "{}'s updater reported a failure".format(name), cur, None
+                if status == "completed" and done_at is None:
+                    done_at = time.time()
+                    say("== {} handed the update to its updater{}".format(name, " ({})".format(note) if note else ""))
+        if restarted and not was_restarted:
+            say("== {} has restarted".format(name))
+            idle_since = None
+        if not restarted and done_at is None:
+            continue                        # still downloading and unpacking the update
+        if arr_updater_running(app):
+            idle_since = None
+            continue
+        if idle_since is None:
+            idle_since = time.time()
+        if restarted and time.time() - idle_since >= ARR_GRACE:
+            # its updater gave up and started the old version again
+            say("== {} is still running {} after restarting".format(name, ver or cur))
+            msg = "{} restarted still on {}: the update to {} didn't install".format(name, ver or cur, want)
+            return 1, _clean(msg + (" ({})".format(failure) if failure else "; see {}'s update logs".format(name))), cur, None
+        if not restarted and time.time() - idle_since >= ARR_IDLE:
+            return 100, note or "{} finished without installing the update".format(name), cur, cur
+    # one last look: an update that finished just now still counts (and keeps its rollback copy)
+    ver = arr_version(app, conf, timeout=10)
+    if ver and vt(ver) > vt(cur):
+        say("== {} is running {}".format(name, ver))
+        return 0, "Updated to {}".format(ver), cur, ver
     return 1, "No new version after {} minutes; check {}".format(ARR_TIMEOUT // 60, name), cur, None
 
 
