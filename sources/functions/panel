@@ -700,9 +700,12 @@ function panel_use_fork_remote() {
 # (/etc/swizzin/scripts/panel-systemctl), the old "systemctl enable *" rule is replaced: it let
 # whoever controlled the panel process enable a unit file of their own, i.e. become root. Panels too
 # old for the wrapper keep the old rule so their app buttons don't break; the next update tightens it.
+# Root actions added later (panel-upgrade, panel-f2b, panel-apt, panel-power) each get a rule only once
+# the installed panel uses them, so a server whose panel doesn't keeps exactly the rules it had.
 # The file is checked with visudo before it replaces the current one, so sudo can never be broken.
 panel_sudoers() {
     local wrapper=/etc/swizzin/scripts/panel-systemctl upgrade=/etc/swizzin/scripts/panel-upgrade tmp upg="" upg_alias=""
+    local name alias helper
     tmp=$(mktemp /etc/sudoers.d/.panel.XXXXXX) || return 1
     if [[ -f $wrapper ]] && grep -q "panel-systemctl" /opt/swizzin/core/util.py 2> /dev/null; then
         chown root:root "$wrapper"
@@ -720,6 +723,25 @@ panel_sudoers() {
             upg=", PANELUPG"
             upg_alias="Cmnd_Alias   PANELUPG = $upgrade"
         fi
+        # fail2ban changes, package upgrades, restart/power-off: each only through its own helper, which
+        # checks every argument itself, and only once the installed panel uses that helper (its name on its
+        # own: panel-f2b-collect doesn't count as panel-f2b)
+        for name in f2b:PANELF2B apt:PANELAPT power:PANELPWR; do
+            alias=${name#*:} name=panel-${name%%:*}
+            helper=/etc/swizzin/scripts/$name
+            [[ -f $helper ]] || continue
+            [[ $name != panel-apt || -f /etc/swizzin/scripts/panel-apt-run ]] || continue
+            grep -qE "${name}([^-A-Za-z0-9_]|\$)" /opt/swizzin/core/*.py 2> /dev/null || continue
+            chown root:root "$helper"
+            chmod 755 "$helper"
+            if [[ $name == panel-apt ]]; then
+                chown root:root /etc/swizzin/scripts/panel-apt-run
+                chmod 755 /etc/swizzin/scripts/panel-apt-run
+            fi
+            upg+=", $alias"
+            [[ -z $upg_alias ]] || upg_alias+=$'\n'
+            upg_alias+="Cmnd_Alias   $alias = $helper"
+        done
         cat > "$tmp" << EOSUD
 # managed by swizzin (panel_sudoers): app control only through the checked wrapper
 Defaults:swizzin !logfile
