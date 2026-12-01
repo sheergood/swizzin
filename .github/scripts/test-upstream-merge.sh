@@ -150,4 +150,46 @@ setup uptodate
 run
 expect "nothing new" up-to-date
 
+# promote: master and custom move together to the tested commit, or neither does
+promote() { # sha base_sha -> exit status of the promote step
+    (cd "$fork" && SHA=$1 BASE_SHA=$2 UP=$(git -C "$up" rev-parse HEAD) TARGETS="master custom" TEST_BRANCH=upstream-sync \
+        bash "$script" promote > "$d/log" 2>&1)
+}
+at() { git -C "$d/fork.git" rev-parse "$1"; }
+
+setup promote
+git -C "$fork" push -q origin master:custom
+echo "echo mylar 2" > "$up/scripts/install/mylar.sh"
+upstream_commit 10 "mylar fix"
+run
+expect "promote: merged" merged
+sha=$(get sha) base=$(get base_sha)
+# someone pushes to the scratch branch after the merge job: the tested commit is promoted, not theirs
+git -C "$fork" checkout -q upstream-sync && echo late > "$fork/late" && commit "$fork" 0 "late push" && git -C "$fork" push -q --force origin upstream-sync && git -C "$fork" checkout -q master
+promote "$sha" "$base" || { cat "$d/log"; echo "::error::promote failed"; exit 1; }
+[[ $(at master) == "$sha" && $(at custom) == "$sha" ]] || { echo "::error::master/custom not both at the tested ${sha:0:7}"; exit 1; }
+[[ -n $(git -C "$d/fork.git" tag -l 'pre-sync-*') && -n $(git -C "$d/fork.git" tag -l 'sync-*') ]] || { echo "::error::rollback/sync tags missing"; exit 1; }
+echo "ok: promote moves master and custom to the tested commit"
+pass=$((pass + 1))
+
+setup promote-moved
+git -C "$fork" push -q origin master:custom
+git -C "$fork" checkout -q -b mine origin/custom && echo mine > "$fork/mine" && commit "$fork" 1 "custom only" && git -C "$fork" push -q origin mine:custom && git -C "$fork" checkout -q master
+custom_before=$(at custom)
+echo "echo mylar 2" > "$up/scripts/install/mylar.sh"
+upstream_commit 10 "mylar fix"
+run
+expect "promote-moved: merged" merged
+sha=$(get sha) base=$(get base_sha)
+if promote "$sha" "$base"; then
+    echo "::error::promote succeeded although custom had moved"
+    exit 1
+fi
+[[ $(at master) == "$base" ]] || { echo "::error::master moved to $(at master) although custom was refused"; exit 1; }
+[[ $(at custom) == "$custom_before" ]] || { echo "::error::custom was overwritten"; exit 1; }
+[[ -z $(git -C "$d/fork.git" tag -l 'sync-*') ]] || { echo "::error::sync tag created for a refused promote"; exit 1; }
+grep -q "none of them was moved" "$d/log" || { cat "$d/log"; echo "::error::refusal not reported"; exit 1; }
+echo "ok: promote moves neither branch when custom moved since the merge"
+pass=$((pass + 1))
+
 echo "upstream sync rules ok ($pass cases)"
