@@ -378,6 +378,26 @@ class ClockJumps(Base):
         self.assertLessEqual(max(m1), self.clock.t)
 
 
+class WrongClock(Base):
+    def test_clock_years_behind_touches_nothing(self):
+        self.c.sample()
+        self.run_for(30)
+        self.c.flush()
+        before = rows(self.db, "raw")
+        self.clock.go(5, wall=86400 * 365)       # 1971: a board that lost its clock, before NTP
+        self.box.step()
+        self.c.tick()
+        self.run_for(60)
+        self.assertFalse(self.c.flush())
+        self.assertEqual(self.c.buf, [])
+        self.assertEqual(rows(self.db, "raw"), before, "history kept, nothing written with the wrong time")
+        self.clock.go(5, wall=T0 + 600)          # NTP sets it right
+        self.box.step()
+        self.c.tick()
+        self.c.flush()
+        self.assertEqual(len(rows(self.db, "raw")), len(before) + 1)
+
+
 class Database(Base):
     def test_schema_meta_and_modes(self):
         self.c.sample()
