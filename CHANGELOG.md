@@ -1,5 +1,46 @@
 # Changelog
 
+## [sheergood-28] (Dec 1 2026)
+
+For the rebuilt panel (swizzin_dashboard sheergood-39 and 40). `box update` adds all of it.
+
+### Added
+- **Metrics history** for the panel's charts (5 minutes to 30 days): `swizzin-metrics.service` reads CPU (user,
+  system, I/O wait, steal), load, memory and cache, swap, network on the default route, physical-disk throughput and
+  running/blocked processes every 5 seconds. It keeps 48 hours of readings, 30 days of minutes, 400 days of hours and
+  daily figures for good in `/var/lib/swizzin/metrics/metrics.sqlite3`. It runs as the panel's own `swizzin` user,
+  not root, at the lowest priority, and uses about 0.02% of a CPU and 16 MB of memory.
+- **fail2ban record:** the fail2ban snapshot lists every address banned right now with when its ban ends (permanent
+  bans included) and each jail's settings, and keeps an all-time ban ledger (`/var/lib/swizzin/f2b-ledger.sqlite3`)
+  that outlives fail2ban's own 8-day history. The collector talks to fail2ban's socket directly: about 10× less CPU.
+- **Memory slots:** the host collector records how many memory slots the board has, so the panel can say
+  "2 of 4 populated".
+- **Root helpers for the panel's buttons**, each the only way the panel can do that job, each checking every
+  argument itself:
+  - `panel-f2b`: unban, ban, a jail's ban time / find time / retries, and the never-ban list. fail2ban checks every
+    change and it is rolled back if refused. The jails can't be switched off.
+  - `panel-apt`: refresh the package lists, list pending updates, and run `apt-get upgrade` (never `dist-upgrade`,
+    never removes packages) as its own background job with a log and state the panel shows.
+  - `panel-power`: restart or power off one minute ahead with a message naming who asked (cancellable), clear the
+    page cache, and the CPU governor / power profile.
+- Each helper gets a sudo rule only once the installed panel uses it, so servers with an older panel keep exactly
+  the rules they have.
+
+### Fixed
+- The panel's sudo rules were refused entirely on systems with sudo-rs (the default sudo on newer Ubuntu), because
+  sudo-rs doesn't know the three logging settings at the top of the file. They're now left out there; the rules
+  themselves are the same. The warning also says why visudo refused the rules.
+
+### Changed
+- Removing the panel also removes the system update state and log. fail2ban settings made in the panel, and the
+  ban ledger, stay.
+
+### Tested
+- New: `test-metrics-collect.py` (roll-ups, retention, counter resets, clock jumps, damaged or replaced database,
+  a real run), `test-metrics-setup.sh`, `test-f2b-live.sh` (real fail2ban), `test-panel-helpers.sh` (every helper
+  against a private fail2ban server and fake apt/systemd/shutdown, refusals, rollbacks, locks),
+  `test-host-collect.py`. Extended: `test-f2b-collect.py`. Fork CI also checks every helper refuses bad input.
+
 ## [sheergood-27] (Dec 1 2026)
 
 ### Fixed

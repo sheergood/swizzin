@@ -1,0 +1,583 @@
+#!/usr/bin/python3 -I
+# The only fail2ban changes the panel (user swizzin) may make as root:
+#   panel-f2b unban <ip> [<jail>]                       unban from one running jail, or from all of them
+#   panel-f2b ban <ip> <jail>                           ban now in that running jail
+#   panel-f2b set <jail> <bantime|findtime|maxretry> <value>
+#   panel-f2b ignore <add|remove> <ip-or-cidr>          the panel's never-ban list
+#   panel-f2b ignore list                               that list, as JSON {"web": [...], "sshd": [...]}
+# Exit codes: 0 ok, 1 failed (one line on stderr says why; nothing was changed), 2 bad request,
+# 3 not available (fail2ban not installed or not running), 4 busy (another panel-f2b is running).
+#
+# Every argument is checked here, never trusted from the panel: an address must parse as one IPv4/IPv6
+# address (a network for "ignore"), a jail must be one fail2ban is running right now, a value must be a
+# plain number in range (bantime/findtime 60 s to 1 year, bantime -1 = for ever; maxretry 1-100).
+# "ban" never bans loopback, this server's own addresses or anything in that jail's ignoreip; "ignore"
+# never takes a network wider than /8 (IPv4) or /32 (IPv6), so it can't switch the jails off for everyone.
+#
+# Settings go in /etc/fail2ban/jail.d/zz-swizzin-panel.local (read after every other jail file, so they
+# win; one section per jail, only the keys set from the panel). The ignore list is swizzin_ignoreip in
+# [DEFAULT] of /etc/fail2ban/jail.d/swizzin-web.local (the admin's own additions file for the swizzin web
+# jails, see sources/functions/panel; everything else in it is kept) and the same addresses are added to
+# sshd's own ignoreip in zz-swizzin-panel.local. A change is kept only if `fail2ban-client -t` accepts the
+# configuration and the jails reload; otherwise the previous files are put back and reloaded.
+# Files are written to a temporary file in the same folder and renamed over the old one; a file or folder
+# that is a symlink, or a folder anyone but root can write to, is refused.
+# Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+# tests only: another fail2ban configuration folder (with its own server socket), honoured only when root
+# runs this directly; sudo always sets SUDO_USER, so it can't come from the panel
+CONF = os.environ.get("SWZ_F2B_CONF", "") if "SUDO_USER" not in os.environ else ""
+os.environ.clear()
+os.environ.update({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"})
+os.umask(0o022)
+
+JAILD = (CONF or "/etc/fail2ban") + "/jail.d"
+PANEL_FILE = JAILD + "/zz-swizzin-panel.local"
+WEB_FILE = JAILD + "/swizzin-web.local"
+LOCK = "/run/swizzin-panel-f2b{}.lock".format(".test" if CONF else "")
+LIMITS = {"bantime": (60, 31536000), "findtime": (60, 31536000), "maxretry": (1, 100)}
+MAX_IGNORE = 100
+JAIL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+ADDR_RE = re.compile(r"^[0-9A-Fa-f:.]{2,45}$")
+NET_RE = re.compile(r"^[0-9A-Fa-f:.]{2,45}(/[0-9]{1,3})?$")
+PANEL_HEADER = """\
+# managed by the swizzin panel (panel-f2b): fail2ban settings changed on the panel's Security page.
+# Read after every other jail file, so these win. Delete a line (or this file) and run
+# `fail2ban-client reload` to go back to the jail's own setting.
+"""
+WEB_HEADER = """\
+# Your own additions to the swizzin web jails (swizzin-web.conf), kept by box update.
+# Addresses that must never be banned (the panel's Security page adds them here too):
+#   [DEFAULT]
+#   swizzin_ignoreip = 203.0.113.7 198.51.100.0/24
+"""
+KNOWN = "%(known/ignoreip)s"
+OWN_VAR = "%(swizzin_panel_ignoreip)s"
+
+
+class Fail(Exception):
+    def __init__(self, code, msg):
+        Exception.__init__(self, msg)
+        self.code = code
+
+
+def run(args, timeout=60):
+    try:
+        p = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "{} timed out".format(args[0])
+    except OSError as e:
+        return 127, str(e)
+    return p.returncode, p.stdout
+
+
+def f2b(*args, timeout=60):
+    return run(["fail2ban-client"] + (["-c", CONF] if CONF else []) + list(args), timeout=timeout)
+
+
+def reason(out):
+    """the line of fail2ban's output that says what went wrong"""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    errors = [re.sub(r"^.*?ERROR\s+", "", ln) for ln in lines if "ERROR" in ln]
+    for ln in errors:   # the first one says why; the ones after it only say that it failed
+        if not re.search(r"test configuration failed|Init of command line failed|configuration stream failed", ln):
+            return ln[:300]
+    return (errors[0] if errors else lines[-1] if lines else "no output")[:300]
+
+
+# ---------------------------------------------------------------------------------- argument checks
+def parse_addr(s):
+    if not ADDR_RE.match(s):
+        raise Fail(2, "'{}' is not an IP address".format(s[:60]))
+    try:
+        ip = ipaddress.ip_address(s)
+    except ValueError:
+        raise Fail(2, "'{}' is not an IP address".format(s[:60]))
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def parse_net(s):
+    if not NET_RE.match(s):
+        raise Fail(2, "'{}' is not an IP address or network".format(s[:60]))
+    try:
+        net = ipaddress.ip_network(s, strict=False)
+    except ValueError:
+        raise Fail(2, "'{}' is not an IP address or network".format(s[:60]))
+    if net.prefixlen < (8 if net.version == 4 else 32):
+        raise Fail(2, "{} is too wide: the widest network the panel takes is /8 for IPv4, /32 for IPv6".format(net))
+    return net
+
+
+def net_str(net):
+    return str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+
+
+def running_jails():
+    if not os.path.exists("/usr/bin/fail2ban-client"):
+        raise Fail(3, "fail2ban isn't installed")
+    rc, out = f2b("status")
+    if rc != 0:
+        raise Fail(3, "fail2ban isn't running")
+    m = re.search(r"Jail list:\s*(.*)$", out, re.M)
+    return [j.strip() for j in (m.group(1) if m else "").split(",") if j.strip()]
+
+
+def jail_name(name):
+    if not JAIL_RE.match(name) or name in ("DEFAULT", "INCLUDES", "Definition", "Init"):
+        raise Fail(2, "'{}' is not a jail name".format(name[:60]))
+    return name
+
+
+def check_jail(name):
+    """a jail fail2ban is running right now (the request is checked before fail2ban is asked)"""
+    if name not in running_jails():
+        raise Fail(2, "fail2ban isn't running a jail called {}".format(name))
+    return name
+
+
+def check_value(key, value):
+    if key not in LIMITS:
+        raise Fail(2, "'{}' can't be set from the panel (bantime, findtime or maxretry)".format(key[:30]))
+    if not re.match(r"^-?[0-9]{1,9}$", value):
+        raise Fail(2, "'{}' is not a whole number".format(value[:30]))
+    n = int(value)
+    lo, hi = LIMITS[key]
+    if not (lo <= n <= hi or (key == "bantime" and n == -1)):
+        what = " seconds" if key != "maxretry" else ""
+        raise Fail(2, "{} must be {}-{}{}{}".format(key, lo, hi, what, " or -1 (for ever)" if key == "bantime" else ""))
+    return n
+
+
+def own_addresses():
+    found = set()
+    rc, out = run(["ip", "-o", "addr", "show"])
+    for m in re.finditer(r"\binet6?\s+([0-9A-Fa-f:.]+)(?:/\d+)?", out if rc == 0 else ""):
+        try:
+            found.add(ipaddress.ip_address(m.group(1)))
+        except ValueError:
+            pass
+    return found
+
+
+def jail_ignored(jail):
+    """the jail's ignoreip as fail2ban runs it: networks, plus what host names resolve to"""
+    rc, out = f2b("get", jail, "ignoreip")
+    if rc != 0:
+        raise Fail(1, "couldn't read the ignore list of {}: {}".format(jail, reason(out)))
+    nets = []
+    for ln in out.splitlines():
+        m = re.match(r"^\s*[|`]-\s*(\S+)\s*$", ln)
+        if not m:
+            continue
+        entry = m.group(1)
+        try:
+            nets.append(ipaddress.ip_network(entry, strict=False))
+            continue
+        except ValueError:
+            pass
+        try:
+            socket.setdefaulttimeout(5)
+            for info in socket.getaddrinfo(entry, None):
+                nets.append(ipaddress.ip_network(info[4][0].split("%")[0]))
+        except (OSError, ValueError, UnicodeError):
+            pass
+    return nets
+
+
+# ---------------------------------------------------------------------------------- files
+def check_dir():
+    try:
+        st = os.lstat(JAILD)
+    except OSError:
+        raise Fail(3, "{} is missing".format(JAILD))
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise Fail(1, "{} must be a folder only root can write to".format(JAILD))
+
+
+def read_file(path):
+    """bytes of a regular file, None if it doesn't exist; never follows a symlink"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Fail(1, "{} is a symlink or can't be read; not touching it".format(path))
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise Fail(1, "{} is not a regular file; not touching it".format(path))
+        return fh.read(1024 * 1024)
+
+
+def write_file(path, data, like=None):
+    """data (bytes) or None (remove); atomic: temp file in the same folder, then rename"""
+    if data is None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    mode, uid, gid = 0o644, 0, 0
+    if like is not None:
+        mode, uid, gid = stat.S_IMODE(like.st_mode), like.st_uid, like.st_gid
+    fd, tmp = tempfile.mkstemp(prefix=".swizzin-panel-", suffix=".tmp", dir=JAILD)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fchown(fh.fileno(), uid, gid)
+            os.fchmod(fh.fileno(), mode)
+            os.fsync(fh.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def stat_of(path):
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+def parse_panel(data):
+    """zz-swizzin-panel.local -> [(section, [(key, value)])] (comments are dropped, order kept)"""
+    sections = []
+    cur = None
+    for raw in (data or b"").decode("utf-8", "replace").splitlines():
+        ln = raw.strip()
+        if not ln or ln[0] in "#;":
+            continue
+        m = re.match(r"^\[([^\]]+)\]$", ln)
+        if m:
+            cur = (m.group(1).strip(), [])
+            sections.append(cur)
+            continue
+        m = re.match(r"^([A-Za-z0-9_.]+)\s*[=:]\s*(.*)$", ln)
+        if m and cur is not None and raw[:1] not in " \t":
+            cur[1].append((m.group(1), m.group(2)))
+            continue
+        raise Fail(1, "{} has a line the panel can't read ({}); fix or remove it".format(PANEL_FILE, ln[:60]))
+    return sections
+
+
+def get_key(sections, jail, key):
+    for name, items in sections:
+        if name == jail:
+            for k, v in items:
+                if k == key:
+                    return v
+    return None
+
+
+def set_key(sections, jail, key, value):
+    """value None removes the key; a section left empty is removed"""
+    for i, (name, items) in enumerate(sections):
+        if name != jail:
+            continue
+        for j, (k, _) in enumerate(items):
+            if k == key:
+                if value is None:
+                    del items[j]
+                else:
+                    items[j] = (k, value)
+                break
+        else:
+            if value is not None:
+                items.append((key, value))
+        if not items:
+            del sections[i]
+        return
+    if value is not None:
+        sections.append((jail, [(key, value)]))
+
+
+def render_panel(sections):
+    out = [PANEL_HEADER]
+    for name, items in sections:
+        out.append("\n[{}]\n".format(name))
+        for k, v in items:
+            out.append("{} = {}\n".format(k, v))
+    return "".join(out).encode()
+
+
+def tokens(value):
+    return [t for t in re.split(r"[\s,]+", value or "") if t]
+
+
+def web_list(data):
+    """swizzin-web.local -> (its lines, None or (first line of swizzin_ignoreip in [DEFAULT], its value,
+    the line after it and its continuation lines))"""
+    lines = (data or b"").decode("utf-8", "replace").splitlines(True)
+    section = None
+    found = None
+    for i, raw in enumerate(lines):
+        ln = raw.strip()
+        m = re.match(r"^\[([^\]]+)\]$", ln)
+        if m:
+            section = m.group(1).strip()
+            continue
+        if section == "DEFAULT" and raw[:1] not in " \t" and re.match(r"^swizzin_ignoreip\s*[=:]", ln):
+            end = i + 1
+            while end < len(lines) and lines[end][:1] in (" ", "\t") and lines[end].strip():
+                end += 1
+            value = re.sub(r"^swizzin_ignoreip\s*[=:]\s*", "", ln)
+            value = " ".join([value] + [x.strip() for x in lines[i + 1:end]])
+            found = (i, value, end)   # the last one wins, as in fail2ban
+    return lines, found
+
+
+def split_comment(value):
+    """entries, and an inline comment kept as it is"""
+    toks = tokens(value)
+    for i, t in enumerate(toks):
+        if t[0] in "#;":
+            return toks[:i], " ".join(toks[i:])
+    return toks, ""
+
+
+def same_entry(tok, net):
+    try:
+        return ipaddress.ip_network(tok, strict=False) == net
+    except ValueError:
+        return False
+
+
+def render_web(data, entries, comment):
+    value = " ".join(entries) + ((" " + comment) if comment else "")
+    line = "swizzin_ignoreip = {}\n".format(value).replace(" \n", "\n")
+    lines, found = web_list(data)
+    if data is None:
+        return (WEB_HEADER + "\n[DEFAULT]\n" + line).encode()
+    if found:
+        i, _, end = found
+        lines[i:end] = [line]
+    else:
+        idx = None
+        for i, raw in enumerate(lines):
+            if raw.strip() == "[DEFAULT]":
+                idx = i
+        if idx is None:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines += ["\n", "[DEFAULT]\n", line]
+        else:
+            lines.insert(idx + 1, line)
+    return "".join(lines).encode()
+
+
+def sshd_ignore_value(mode):
+    return "{} {}".format(KNOWN if mode == "known" else "127.0.0.1/8 ::1", OWN_VAR)
+
+
+# ---------------------------------------------------------------------------------- apply / roll back
+def apply(changes, reload_jails, server_up, check=None):
+    """changes: {path: new bytes or None}. Writes them, tests, reloads; puts the old files back on failure."""
+    old = {}
+    for path in changes:
+        old[path] = (read_file(path), stat_of(path))
+    reloaded = False
+    try:
+        for path, data in changes.items():
+            write_file(path, data, like=old[path][1])
+        rc, out = f2b("-t", timeout=120)
+        if rc != 0:
+            raise Fail(1, "fail2ban didn't accept the new settings: {}".format(reason(out)))
+        if server_up:
+            reloaded = True
+            for jail in reload_jails:
+                rc, out = f2b("reload", jail, timeout=180)
+                if rc != 0:
+                    raise Fail(1, "fail2ban couldn't reload {}: {}".format(jail, reason(out)))
+                rc, out = f2b("status", jail)
+                if rc != 0:
+                    raise Fail(1, "{} didn't come back after the reload".format(jail))
+            if check:
+                check()
+    except BaseException as e:
+        for path, (data, st) in old.items():
+            try:
+                write_file(path, data, like=st)
+            except OSError:
+                pass
+        if reloaded:   # back to the previous settings (a jail whose reload failed is started again)
+            for jail in reload_jails:
+                f2b("reload", jail, timeout=180)
+        if isinstance(e, Fail):
+            raise
+        if isinstance(e, OSError):
+            raise Fail(1, "couldn't write the fail2ban settings: {}".format(e.strerror or e))
+        raise
+
+
+# ---------------------------------------------------------------------------------- actions
+def do_unban(args):
+    if len(args) not in (1, 2):
+        usage()
+    ip = parse_addr(args[0])
+    jail = jail_name(args[1]) if len(args) == 2 else None
+    if jail:
+        check_jail(jail)
+        rc, out = f2b("set", jail, "unbanip", "--report-absent", str(ip))
+        if rc != 0:
+            if "not banned" in out:
+                raise Fail(1, "{} isn't banned in {}".format(ip, jail))
+            raise Fail(1, "fail2ban couldn't unban {}: {}".format(ip, reason(out)))
+    else:
+        running_jails()
+        rc, out = f2b("unban", str(ip))
+        if rc != 0:
+            raise Fail(1, "fail2ban couldn't unban {}: {}".format(ip, reason(out)))
+        if out.strip() == "0":
+            raise Fail(1, "{} isn't banned".format(ip))
+    print("unbanned")
+
+
+def do_ban(args):
+    if len(args) != 2:
+        usage()
+    ip = parse_addr(args[0])
+    jail = jail_name(args[1])
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        raise Fail(2, "{} can't be banned".format(ip))
+    check_jail(jail)
+    if ip in own_addresses():
+        raise Fail(2, "{} is one of this server's own addresses".format(ip))
+    for net in jail_ignored(jail):
+        if net.version == ip.version and ip in net:
+            raise Fail(2, "{} is on the ignore list of {} ({})".format(ip, jail, net))
+    rc, out = f2b("set", jail, "banip", str(ip))
+    if rc != 0:
+        raise Fail(1, "fail2ban couldn't ban {}: {}".format(ip, reason(out)))
+    print("banned")
+
+
+def do_set(args):
+    if len(args) != 3:
+        usage()
+    jail, key = jail_name(args[0]), args[1]
+    n = check_value(key, args[2])
+    check_jail(jail)
+    check_dir()
+    sections = parse_panel(read_file(PANEL_FILE))
+    set_key(sections, jail, key, str(n))
+
+    def verify():
+        rc, out = f2b("get", jail, key)
+        if rc != 0 or out.strip().splitlines()[-1:] != [str(n)]:
+            raise Fail(1, "fail2ban still uses another {} for {}: a file read after zz-swizzin-panel.local sets it".format(key, jail))
+    apply({PANEL_FILE: render_panel(sections)}, [jail], True, verify)
+    print("saved")
+
+
+def do_ignore(args):
+    if args == ["list"]:
+        check_dir()
+        _, found = web_list(read_file(WEB_FILE))
+        web = split_comment(found[1])[0] if found else []
+        sshd = tokens(get_key(parse_panel(read_file(PANEL_FILE)), "sshd", "swizzin_panel_ignoreip"))
+        print(json.dumps({"web": web, "sshd": sshd}))
+        return
+    if len(args) != 2 or args[0] not in ("add", "remove"):
+        usage()
+    add = args[0] == "add"
+    net = parse_net(args[1])
+    entry = net_str(net)
+    if not os.path.exists("/usr/bin/fail2ban-client"):
+        raise Fail(3, "fail2ban isn't installed")
+    check_dir()
+    server_up = f2b("ping")[0] == 0
+    jails = running_jails() if server_up else []
+
+    web_data = read_file(WEB_FILE)
+    _, found = web_list(web_data)
+    web, comment = split_comment(found[1]) if found else ([], "")
+    sections = parse_panel(read_file(PANEL_FILE))
+    sshd = tokens(get_key(sections, "sshd", "swizzin_panel_ignoreip"))
+
+    in_web = [t for t in web if same_entry(t, net)]
+    in_sshd = [t for t in sshd if same_entry(t, net)]
+    if add:
+        if in_web and in_sshd:
+            print("added")
+            return
+        if not in_web:
+            web.append(entry)
+        if not in_sshd:
+            sshd.append(entry)
+        if len(web) > MAX_IGNORE or len(sshd) > MAX_IGNORE:
+            raise Fail(2, "the ignore list is full ({} entries)".format(MAX_IGNORE))
+    else:
+        if not in_web and not in_sshd:
+            raise Fail(1, "{} isn't on the panel's ignore list".format(entry))
+        web = [t for t in web if t not in in_web]
+        sshd = [t for t in sshd if t not in in_sshd]
+
+    set_key(sections, "sshd", "swizzin_panel_ignoreip", " ".join(sshd) if sshd else None)
+    reload_jails = [j for j in jails if j == "sshd" or j.startswith("swizzin-")]
+    changes = {WEB_FILE: render_web(web_data, web, comment)}
+    for mode in ("known", "literal"):
+        set_key(sections, "sshd", "ignoreip", sshd_ignore_value(mode) if sshd else None)
+        changes[PANEL_FILE] = render_panel(sections)
+        try:
+            apply(changes, reload_jails, server_up)
+            break
+        except Fail as e:
+            # %(known/ignoreip)s needs an ignoreip in some [DEFAULT]; without one (no ignoreip set anywhere)
+            # sshd's own list is just loopback
+            if mode == "literal" or not sshd or "known/ignoreip" not in str(e):
+                raise
+    print("added" if add else "removed")
+
+
+def usage():
+    raise Fail(2, "usage: panel-f2b unban <ip> [<jail>] | ban <ip> <jail> | set <jail> <bantime|findtime|maxretry> <value>"
+                  " | ignore <add|remove> <ip-or-network> | ignore list")
+
+
+def main(argv):
+    actions = {"unban": do_unban, "ban": do_ban, "set": do_set, "ignore": do_ignore}
+    if not argv or argv[0] not in actions:
+        usage()
+    for a in argv[1:]:
+        if not a or len(a) > 100 or a.startswith("-") and not re.match(r"^-1$", a):
+            raise Fail(2, "panel-f2b: '{}' is not allowed here".format(a[:60]))
+    if os.geteuid() != 0:
+        raise Fail(1, "panel-f2b must run as root")
+    lockfd = os.open(LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    deadline = time.time() + (2 if CONF else 30)
+    while True:
+        try:
+            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.time() > deadline:
+                raise Fail(4, "another fail2ban change from the panel is still running")
+            time.sleep(0.5)
+    actions[argv[0]](argv[1:])
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except Fail as e:
+        msg = str(e)
+        print(msg if msg.startswith("panel-f2b") or msg.startswith("usage") else "panel-f2b: " + msg, file=sys.stderr)
+        sys.exit(e.code)

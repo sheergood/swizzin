@@ -1,0 +1,179 @@
+#!/bin/bash
+# The only package commands the panel (user swizzin) may run as root:
+#   panel-apt refresh                 apt-get update (waits up to 5 min for another apt; 10 min at most)
+#   panel-apt list                    the packages that can be upgraded, as JSON:
+#                                     [{"name","from","to","origin","arch","security":bool}]
+#   panel-apt upgrade [--by USER]     start `apt-get upgrade` as its own systemd job (panel-apt-run) and
+#                                     return at once ("started"); progress in /var/lib/swizzin/apt-upgrade.json,
+#                                     output in /var/lib/swizzin/apt-upgrade.log (both root:swizzin 0640)
+# Only `apt-get upgrade`: never dist-upgrade, never removes a package, keeps the admin's config files.
+# An upgrade refuses (exit 4) while one is already running, while a box command or a panel app upgrade
+# runs, or while another apt/dpkg holds its locks.
+# Exit codes: 0 ok, 1 failed (one line on stderr says why), 2 bad request, 3 not available, 4 busy.
+set -euo pipefail
+# tests only (honoured when root runs this directly; sudo always sets SUDO_USER): fake commands in
+# $SWZ_APT_TEST/bin, state, log and lock files under $SWZ_APT_TEST
+test_root=""
+[[ -z ${SUDO_USER:-} && -n ${SWZ_APT_TEST:-} ]] && test_root=$SWZ_APT_TEST
+# nothing from the caller's environment reaches apt (APT_CONFIG could name a config that runs commands);
+# sudo already resets it, this holds even where sudo is set up to keep some
+while IFS= read -r v; do unset "$v" 2> /dev/null || true; done < <(compgen -e)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C LANG=C
+[[ -n $test_root ]] && PATH=$test_root/bin:$PATH
+dir=${test_root:-/var/lib/swizzin}
+state=$dir/apt-upgrade.json
+log=$dir/apt-upgrade.log
+run=/etc/swizzin/scripts/panel-apt-run
+[[ -n $test_root ]] && run=$test_root/panel-apt-run
+
+usage() {
+    echo "usage: panel-apt refresh | list | upgrade [--by USER]" >&2
+    exit 2
+}
+fail() { # code message
+    echo "panel-apt: $2" >&2
+    exit "$1"
+}
+command -v apt-get > /dev/null 2>&1 || fail 3 "apt isn't available on this server"
+
+upgrade_running() { systemctl is-active -q swizzin-apt-upgrade.service 2> /dev/null; }
+
+# 0 when another apt or dpkg holds one of its locks right now. Read from /proc/locks (the locks apt and
+# dpkg take are POSIX locks), so checking never takes a lock itself and never gets in another apt's way.
+apt_locked() {
+    /usr/bin/python3 -I - "${test_root}" << 'EOPY'
+import os, sys
+root = sys.argv[1]
+want = set()
+for f in ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock"):
+    try:
+        st = os.stat(root + f)
+    except OSError:
+        continue
+    want.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+try:
+    lines = open("/proc/locks").read().splitlines()
+except OSError:
+    sys.exit(1)
+for ln in lines:
+    parts = ln.split()
+    if "->" in parts:          # a waiter, not a holder
+        continue
+    for p in parts:
+        bits = p.split(":")
+        if len(bits) == 3:
+            try:
+                key = (int(bits[0], 16), int(bits[1], 16), int(bits[2]))
+            except ValueError:
+                continue
+            if key in want:
+                sys.exit(0)
+sys.exit(1)
+EOPY
+}
+
+json_str() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
+
+case "${1:-}" in
+    refresh)
+        (($# == 1)) || usage
+        upgrade_running && fail 4 "an upgrade from the panel is running; refresh when it's done"
+        out=$(mktemp)
+        trap 'rm -f "$out"' EXIT
+        start=$(date +%s)
+        while true; do
+            left=$((600 - ($(date +%s) - start)))
+            ((left > 0)) || fail 1 "apt-get update didn't finish in 10 minutes"
+            rc=0
+            timeout "$left" apt-get update -q < /dev/null > "$out" 2>&1 || rc=$?
+            # another apt (apt-daily, unattended-upgrades, a box command) holds the lists: wait for it
+            if ((rc != 0)) && grep -q 'Could not get lock' "$out"; then
+                (($(date +%s) - start < 300)) || fail 4 "another apt has been running for 5 minutes; try again later"
+                sleep 10
+                continue
+            fi
+            break
+        done
+        if ((rc == 124)); then fail 1 "apt-get update didn't finish in 10 minutes"; fi
+        if ((rc != 0)); then
+            why=$(grep -E '^(E|Err):' "$out" | tail -n1 | cut -c1-300)
+            fail 1 "apt-get update failed: ${why:-exit $rc}"
+        fi
+        echo refreshed
+        ;;
+    list)
+        (($# == 1)) || usage
+        listed=$(apt list --upgradable 2> /dev/null) || fail 1 "apt couldn't list the upgradable packages"
+        printf '%s\n' "$listed" | /usr/bin/python3 -I -c '
+import json, re, sys
+pat = re.compile(r"^([A-Za-z0-9][A-Za-z0-9+.:_-]*)/(\S+)\s+(\S+)\s+(\S+)\s+\[upgradable from:\s*([^\]\s]+)\s*\]")
+out = []
+for ln in sys.stdin:
+    m = pat.match(ln.strip())
+    if not m:
+        continue
+    name, suites, new, arch, old = m.groups()
+    out.append({"name": name, "from": old, "to": new, "origin": suites, "arch": arch,
+                "security": any("security" in s for s in suites.split(","))})
+print(json.dumps(out))
+'
+        ;;
+    upgrade)
+        shift
+        by=""
+        while (($#)); do
+            case "$1" in
+                --by)
+                    (($# >= 2)) || usage
+                    by=$2
+                    [[ $by =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]] || usage
+                    shift
+                    ;;
+                *) usage ;;
+            esac
+            shift
+        done
+        # one caller at a time from here to the job being queued, so two quick clicks can't start two
+        exec 9> /run/swizzin-panel-apt${test_root:+.test}.lock
+        flock -w 10 9 || fail 4 "another upgrade is starting"
+        upgrade_running && fail 4 "an upgrade from the panel is already running"
+        if pgrep -f '/usr/local/bin/box( |$)' > /dev/null 2>&1; then
+            fail 4 "a box command is running on the server; try again when it's done"
+        fi
+        if [[ $(systemctl list-units --no-legend --plain 'swizzin-upgrade-*' 2> /dev/null || true) == *swizzin-upgrade-* ]]; then
+            fail 4 "an app upgrade from the panel is running; try again when it's done"
+        fi
+        apt_locked && fail 4 "another apt or dpkg is running (automatic updates?); try again in a few minutes"
+        # the state and log live in a folder only root can change (nobody can swap a file for a symlink)
+        mkdir -p "$dir"
+        [[ ! -L $dir && $(stat -c '%u' "$dir") == 0 && $(($(stat -c '0%a' "$dir") & 8#022)) == 0 ]] ||
+            fail 1 "$dir must be a folder only root can write to"
+        rm -f "$log"
+        : > "$log"
+        chgrp swizzin "$log" 2> /dev/null || true
+        chmod 0640 "$log"
+        tmp=$(mktemp "${dir}/.apt-upgrade.XXXXXX")
+        printf '{"state":"running","started":%s,"finished":null,"packages":0,"message":"Starting the upgrade","by":"%s","boot":"%s","reboot_required":false}\n' \
+            "$(date +%s)" "$(json_str "$by")" "$(cat /proc/sys/kernel/random/boot_id 2> /dev/null || true)" > "$tmp"
+        chgrp swizzin "$tmp" 2> /dev/null || true
+        chmod 0640 "$tmp"
+        mv -f "$tmp" "$state"
+        args=()
+        [[ -n $by ]] && args=(--by "$by")
+        # dpkg must never be killed half way: a stop (or the 2 h limit) only asks panel-apt-run to stop,
+        # which lets apt finish first (up to TimeoutStopSec)
+        if ! systemd-run --unit=swizzin-apt-upgrade --description="swizzin panel: apt-get upgrade" --collect --quiet \
+            -p TimeoutStartSec=7200 -p TimeoutStopSec=1200 -p KillMode=mixed -p Type=oneshot --no-block \
+            "$run" "${args[@]}" > /dev/null 2>&1; then
+            tmp=$(mktemp "${dir}/.apt-upgrade.XXXXXX")
+            printf '{"state":"failed","started":%s,"finished":%s,"packages":0,"message":"The upgrade job could not be started","by":"%s","boot":"","reboot_required":false}\n' \
+                "$(date +%s)" "$(date +%s)" "$(json_str "$by")" > "$tmp"
+            chgrp swizzin "$tmp" 2> /dev/null || true
+            chmod 0640 "$tmp"
+            mv -f "$tmp" "$state"
+            fail 1 "the upgrade job could not be started"
+        fi
+        echo started
+        ;;
+    *) usage ;;
+esac

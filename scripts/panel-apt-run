@@ -1,0 +1,107 @@
+#!/bin/bash
+# Runs `apt-get upgrade` for the panel, as root, inside its own systemd job (started by panel-apt upgrade;
+# not callable through sudo):
+#   panel-apt-run [--by USER]
+# State in /var/lib/swizzin/apt-upgrade.json:
+#   {"state":"running|done|failed","started","finished","packages":n,"message","by","boot","reboot_required"}
+# (boot = the boot it ran in: a "running" state from an earlier boot was cut off by a restart); output in
+# /var/lib/swizzin/apt-upgrade.log (root:swizzin 0640, last 3000 lines kept).
+# Never dist-upgrade and never removes a package; config files the admin changed are kept (confold);
+# needrestart only lists the services to restart. A stop (systemctl stop, or the job's time limit) lets
+# apt finish what it is doing first, so dpkg is never cut off half way.
+set -uo pipefail
+test_root=""
+[[ -z ${SUDO_USER:-} && -n ${SWZ_APT_TEST:-} ]] && test_root=$SWZ_APT_TEST
+while IFS= read -r v; do unset "$v" 2> /dev/null || true; done < <(compgen -e)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C LANG=C HOME=/root TERM=dumb
+[[ -n $test_root ]] && PATH=$test_root/bin:$PATH
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none UCF_FORCE_CONFFOLD=1
+
+by=""
+while (($#)); do
+    case "$1" in
+        --by)
+            by=${2:-}
+            shift
+            ;;
+        *) exit 2 ;;
+    esac
+    shift
+done
+[[ -z $by || $by =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]] || by=""
+dir=${test_root:-/var/lib/swizzin}
+state=$dir/apt-upgrade.json
+log=$dir/apt-upgrade.log
+reboot_flag=${test_root}/run/reboot-required
+started=$(date +%s)
+boot=$(cat /proc/sys/kernel/random/boot_id 2> /dev/null || true)
+packages=0 finished_ok="" stopping="" pid=""
+
+write_state() { # state message
+    local tmp end=null reboot=false
+    [[ $1 == running ]] || end=$(date +%s)
+    [[ -e $reboot_flag ]] && reboot=true
+    tmp=$(mktemp "${dir}/.apt-upgrade.XXXXXX") || return 0
+    printf '{"state":"%s","started":%s,"finished":%s,"packages":%s,"message":"%s","by":"%s","boot":"%s","reboot_required":%s}\n' \
+        "$1" "$started" "$end" "$packages" "$(printf '%s' "$2" | tr -d '"\\' | tr '\n\t' '  ')" "$by" "$boot" "$reboot" > "$tmp"
+    chgrp swizzin "$tmp" 2> /dev/null || true
+    chmod 0640 "$tmp"
+    mv -f "$tmp" "$state"
+}
+say() { echo "== $*" >> "$log"; }
+trim_log() {
+    tail -n 3000 "$log" | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r$//' > "${log}.tmp" 2> /dev/null && cat "${log}.tmp" > "$log"
+    rm -f "${log}.tmp"
+}
+on_exit() {
+    [[ -n $finished_ok ]] && return
+    say "The upgrade was interrupted"
+    trim_log
+    write_state failed "The upgrade was interrupted; see the log"
+}
+trap on_exit EXIT
+trap 'stopping=1' TERM INT HUP
+
+if [[ -L $log || ! -f $log ]]; then
+    rm -f "$log"
+    : > "$log"
+fi
+chgrp swizzin "$log" 2> /dev/null || true
+chmod 0640 "$log"
+write_state running "Upgrading packages"
+say "apt-get upgrade from the panel${by:+ (by ${by})}, $(date -u '+%Y-%m-%d %H:%M UTC')"
+
+apt-get -y -q -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    upgrade < /dev/null >> "$log" 2>&1 &
+pid=$!
+# a signal interrupts `wait` but not apt: keep waiting for it
+rc=0
+while true; do
+    wait "$pid"
+    rc=$?
+    if ((rc > 128)) && kill -0 "$pid" 2> /dev/null; then
+        [[ -n $stopping ]] && say "Asked to stop; letting apt finish first"
+        continue
+    fi
+    break
+done
+n=$(grep -oE '^[0-9]+ upgraded, ' "$log" | tail -n1 | grep -oE '^[0-9]+' || true)
+packages=${n:-0}
+say "apt-get upgrade finished (exit ${rc})"
+finished_ok=1
+trim_log
+if ((rc == 0)); then
+    if ((packages == 0)); then
+        msg="Everything was up to date already"
+    elif ((packages == 1)); then
+        msg="1 package upgraded"
+    else
+        msg="${packages} packages upgraded"
+    fi
+    [[ -e $reboot_flag ]] && msg="${msg}; restart the server to finish"
+    write_state "done" "$msg"
+else
+    why=$(grep -E '^E:' "$log" | tail -n1 | cut -c1-200)
+    write_state failed "The upgrade failed${why:+: ${why#E: }}; see the log"
+fi
+exit 0

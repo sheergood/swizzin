@@ -36,7 +36,7 @@ jobs:
       - name: shellcheck the panel's update scripts (warnings too)
         run: shellcheck -S warning -x scripts/panel-upgrade scripts/panel-upgrade-run
       - name: python collectors
-        run: python3 -m py_compile scripts/panel-f2b-known-ip scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect
+        run: python3 -m py_compile scripts/panel-f2b-known-ip scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect scripts/panel-metrics-collect
       - name: update check (all sources faked)
         run: python3 .github/scripts/test-panel-updates.py && python3 .github/scripts/test-f2b-collect.py
       - name: fail2ban web jails (config accepted, filters match only attacks, admin ignoreip kept, 8-day history)
@@ -91,6 +91,39 @@ jobs:
             [[ $rc -eq 3 ]] || { echo "::error::not-installed app ($args) exited $rc, expected 3"; exit 1; }
           done
           [[ $(sudo scripts/panel-upgrade features) == *rollback* ]] || { echo "::error::features"; exit 1; }
+      - name: panel-f2b, panel-apt and panel-power refuse anything outside their lists
+        run: |
+          set -u
+          refuse() { # helper args...: must exit 2
+            local h=$1 rc=0; shift
+            sudo "scripts/$h" "$@" > /dev/null 2>&1 || rc=$?
+            [[ $rc -eq 2 ]] || { echo "::error::$h $* exited $rc, expected 2"; exit 1; }
+          }
+          f2b=("" "x" "unban" "unban 1.2.3" "unban -x" "unban 1.2.3.4/24" "unban 1.2.3.4 ../x" "unban 1.2.3.4 a b" "ban 1.2.3.4"
+               "ban 127.0.0.1 sshd" "ban ::1 sshd" "ban 0.0.0.0 sshd" "ban 203.0.113.9 sshd;id" "set sshd bantime 59" "set sshd bantime -2"
+               "set sshd maxretry 101" "set sshd maxretry 0" "set sshd enabled 0" "set sshd bantime 1e3" "set sshd ignoreip 1"
+               "ignore add 0.0.0.0/0" "ignore add ::/16" "ignore add example.com" "ignore add 1.2.3.4;id" "ignore flush" "ignore list x")
+          for args in "${f2b[@]}"; do read -ra av <<< "$args"; refuse panel-f2b "${av[@]}"; done
+          apt=("" "x" "dist-upgrade" "full-upgrade" "install vim" "list x" "refresh x" "upgrade x" "upgrade -y" "upgrade --by"
+               "upgrade --by x;id" "upgrade --by ../x")
+          for args in "${apt[@]}"; do read -ra av <<< "$args"; refuse panel-apt "${av[@]}"; done
+          pwr=("" "x" "halt" "reboot now" "reboot +5" "reboot -r" "reboot --by" "reboot --by x;id" "poweroff --by root extra"
+               "cancel x" "status x" "drop-caches 3" "governor ../x" "governor a b" "governor --x" "profile a b")
+          for args in "${pwr[@]}"; do read -ra av <<< "$args"; refuse panel-power "${av[@]}"; done
+          refuse panel-f2b unban "1.2.3.4 sshd"
+          # not available here: 3
+          na() { local rc=0; sudo "$@" > /dev/null 2>&1 || rc=$?; [[ $rc -eq 3 ]] || { echo "::error::$* exited $rc, expected 3"; exit 1; }; }
+          command -v powerprofilesctl > /dev/null || na scripts/panel-power profile
+          [[ -e /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors ]] || na scripts/panel-power governor
+          sudo fail2ban-client ping > /dev/null 2>&1 || na scripts/panel-f2b unban 203.0.113.9
+          sudo scripts/panel-power status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert set(d) == {"pending", "at"}, d'
+          sudo scripts/panel-apt list | python3 -c 'import json,sys; assert isinstance(json.load(sys.stdin), list)'
+      - name: panel helpers (fail2ban changes and rollback, apt upgrade job, restart and governor, sudo rules)
+        run: |
+          python3 -m pyflakes scripts/panel-f2b scripts/panel-power 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-f2b scripts/panel-power; }
+          shellcheck -S warning -x scripts/panel-apt scripts/panel-apt-run .github/scripts/test-panel-helpers.sh
+          sudo apt-get install -y -q fail2ban > /dev/null
+          sudo bash .github/scripts/test-panel-helpers.sh
       - name: upstream sync rules (quarantine, approval triggers, conflicts, approvals)
         run: |
           shellcheck -S warning .github/scripts/upstream-merge.sh .github/scripts/test-upstream-merge.sh
@@ -114,12 +147,29 @@ jobs:
         run: |
           python3 -m pyflakes scripts/panel-disk-collect .github/scripts/test-disk-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-disk-collect .github/scripts/test-disk-collect.py; }
           python3 .github/scripts/test-disk-collect.py
+      - name: host info (memory modules and the board's slot count)
+        run: |
+          python3 -m pyflakes scripts/panel-host-collect .github/scripts/test-host-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-host-collect .github/scripts/test-host-collect.py; }
+          python3 .github/scripts/test-host-collect.py
       - name: temperature history (DH67BL board chips, Dell/HPE/Supermicro controllers, hourly maths, driver probe)
         run: |
           python3 -m pyflakes scripts/panel-sensors-collect .github/scripts/test-sensors-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-sensors-collect .github/scripts/test-sensors-collect.py; }
           python3 -W error::ResourceWarning .github/scripts/test-sensors-collect.py
           sudo python3 .github/scripts/test-sensors-collect.py
           sudo bash .github/scripts/test-sensors-setup.sh
+      - name: metrics history (5-second readings, minute/hour/day roll-ups, keep times, resets, clock jumps, database lost or busy, the real service)
+        run: |
+          python3 -m pyflakes scripts/panel-metrics-collect .github/scripts/test-metrics-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-metrics-collect .github/scripts/test-metrics-collect.py; }
+          python3 -W error::ResourceWarning .github/scripts/test-metrics-collect.py
+          shellcheck -S warning -x .github/scripts/test-metrics-setup.sh
+          sudo --preserve-env=CI bash .github/scripts/test-metrics-setup.sh
+      - name: fail2ban record (every active ban, jail settings, all-time ledger; then against a real fail2ban server)
+        run: |
+          python3 -m pyflakes scripts/panel-f2b-collect .github/scripts/test-f2b-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-f2b-collect .github/scripts/test-f2b-collect.py; }
+          python3 -W error::ResourceWarning .github/scripts/test-f2b-collect.py    # fail2ban's own Python package is installed by now
+          shellcheck -S warning -x .github/scripts/test-f2b-live.sh
+          sudo systemctl stop fail2ban 2> /dev/null || true                          # the test runs its own server
+          sudo bash .github/scripts/test-f2b-live.sh
       - name: SMART collector (time limits, two RAID controllers, files only the panel can read)
         run: |
           shellcheck -S warning -x scripts/panel-smart-collect .github/scripts/test-smart-collect.sh

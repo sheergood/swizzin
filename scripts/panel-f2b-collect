@@ -2,9 +2,29 @@
 # swizzin panel — fail2ban collector
 # Runs as root from swizzin-f2b.timer and writes jail status plus recent bans to
 # /var/lib/swizzin/fail2ban.json for the unprivileged panel. Read-only towards fail2ban.
+#
+# fail2ban.json (0640 root:swizzin) holds, besides the jails' counters and the last bans:
+#   active       every address banned right now: {"ip", "jail", "start", "end"}, newest first, end null =
+#                banned for good (bantime -1). From `get <jail> banip --with-time` (fail2ban 0.11+, the ban's
+#                own bantime, so increased bantimes are right), else the jail's banned list joined with
+#                fail2ban's database (bips, else the newest row in bans)
+#   jail_config  per running jail: bantime, findtime (seconds), maxretry, ignoreip as the server has them
+#                now; backend and filter from the jail's configuration (filter is null when fail2ban's own
+#                config reader can't be loaded); enabled
+#   ledger       true once /var/lib/swizzin/f2b-ledger.sqlite3 exists
+#
+# The ledger is the all-time record of bans: fail2ban forgets bans after its dbpurgeage (8 days with
+# swizzin's jails), the ledger never does. Each run copies every ban fail2ban's database has (the first run
+# copies all of them; later runs those of the last day, which covers bans written late), and
+# UNIQUE(ip, jail, t) keeps each one once. journal_mode=DELETE so the panel reads it with mode=ro.
+#
+# fail2ban is asked through its socket from this process when its Python package is there (one
+# fail2ban-client start costs ~0.1 s of CPU and a run asks about 6 things per jail), else through
+# fail2ban-client; both give the same text.
 # Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
 import grp
 import json
+import logging
 import os
 import re
 import shutil
@@ -13,17 +33,59 @@ import subprocess
 import tempfile
 import time
 
-OUT = "/var/lib/swizzin/fail2ban.json"
-DB = "/var/lib/fail2ban/fail2ban.sqlite3"
+OUT = os.environ.get("SWZ_F2B_OUT", "/var/lib/swizzin/fail2ban.json")      # SWZ_*: tests only
+DB = os.environ.get("SWZ_F2B_DB", "/var/lib/fail2ban/fail2ban.sqlite3")
+LEDGER = os.environ.get("SWZ_F2B_LEDGER", "/var/lib/swizzin/f2b-ledger.sqlite3")
+CLIENT = os.environ.get("SWZ_F2B_CLIENT", "fail2ban-client")
+SOCK = os.environ.get("SWZ_F2B_SOCK", "/var/run/fail2ban/fail2ban.sock")
+CONF = os.environ.get("SWZ_F2B_CONF", "/etc/fail2ban")
 RECENT = 60
+LEDGER_OVERLAP = 86400   # each run re-reads this much of fail2ban's bans: a ban can be written with an older time
+_direct = None           # (CSocket, Beautifier) once fail2ban's own client code is loaded, False when it can't be
 
 
-def client(*args):
+def run_client(*args):
     try:
-        return subprocess.run(["fail2ban-client"] + list(args), stdout=subprocess.PIPE,
+        return subprocess.run([CLIENT] + list(args), stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, universal_newlines=True, timeout=15).stdout
     except Exception:
         return ""
+
+
+def _socket_client():
+    global _direct
+    if _direct is None:
+        _direct = False
+        if "SWZ_F2B_CLIENT" not in os.environ and os.path.exists(SOCK):
+            try:
+                logging.getLogger("fail2ban").setLevel(logging.ERROR)
+                from fail2ban.client.csocket import CSocket
+                from fail2ban.client.beautifier import Beautifier
+                _direct = (CSocket, Beautifier)
+            except Exception:
+                pass
+    return _direct
+
+
+def client(*args):
+    """What `fail2ban-client <args>` prints ("" on an error)."""
+    global _direct
+    direct = _socket_client()
+    if direct:
+        try:
+            sock = direct[0](SOCK, timeout=15)
+            try:
+                ret = sock.send(list(args))
+            finally:
+                sock.close()
+            if ret[0] != 0:
+                return ""
+            b = direct[1]()
+            b.setInputCmd(list(args))
+            return "{}\n".format(b.beautify(ret[1]))      # printed, like fail2ban-client does
+        except Exception:
+            _direct = False          # not this fail2ban's protocol, or the server is gone: use the client
+    return run_client(*args)
 
 
 def field(text, name):
@@ -91,10 +153,185 @@ def _int(text, default):
     return int(m.group(0)) if m else default
 
 
+def ip_list(text):
+    """The addresses in `get <jail> ignoreip` (or any "|- x / `- y" list fail2ban-client prints)."""
+    return [m.group(1) for m in re.finditer(r"^\s*[|`]-\s*(\S+)\s*$", text or "", re.M)]
+
+
+def jail_sources(names):
+    """{jail: {"backend", "filter"}} from the jails' configuration."""
+    out = {}
+    try:
+        logging.getLogger("fail2ban").setLevel(logging.ERROR)
+        from fail2ban.client.jailsreader import JailsReader
+        reader = JailsReader()
+        reader.setBaseDir(CONF)
+        if not reader.read():
+            raise ValueError("no jail.conf in " + CONF)
+        for name in names:
+            if reader.has_section(name):
+                src = out[name] = {}
+                for opt in ("backend", "filter"):
+                    try:
+                        src[opt] = reader.get(name, opt)
+                    except Exception:
+                        src[opt] = None
+        return out
+    except Exception:
+        pass
+    # no fail2ban Python package for this Python: the backend is in the client's config dump
+    for line in run_client("-d").splitlines():
+        m = re.match(r"^\['add', '([^']+)', '([^']+)'\]$", line.strip())
+        if m and m.group(1) in names:
+            out[m.group(1)] = {"backend": m.group(2), "filter": None}
+    return out
+
+
+def jail_config(names):
+    sources = jail_sources(names)
+    out = {}
+    for name in names:
+        src = sources.get(name, {})
+        out[name] = {"bantime": _int(client("get", name, "bantime"), None),
+                     "findtime": _int(client("get", name, "findtime"), None),
+                     "maxretry": _int(client("get", name, "maxretry"), None),
+                     "ignoreip": ip_list(client("get", name, "ignoreip")),
+                     "backend": src.get("backend"), "filter": src.get("filter"), "enabled": True}
+    return out
+
+
+WITH_TIME = re.compile(r"^(\S+)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \+ (-?\d+) = ")
+
+
+def _ends(start, bantime):
+    if start is None or bantime is None:
+        return None
+    return None if bantime < 0 else start + bantime
+
+
+def db_bans(ips_by_jail):
+    """{(ip, jail): (start, bantime)} for addresses fail2ban's banip --with-time didn't give: its current
+    bans (bips, fail2ban 0.11+), else the newest ban of that address in that jail."""
+    found = {}
+    if not ips_by_jail or not os.path.exists(DB):
+        return found
+    try:
+        con = sqlite3.connect("file:{}?mode=ro".format(DB), uri=True, timeout=5)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("bips", "bans"):
+                if table not in tables:
+                    continue
+                cols = {r[1] for r in con.execute("PRAGMA table_info({})".format(table))}
+                bt = "bantime" if "bantime" in cols else "NULL"
+                for jail, ips in ips_by_jail.items():
+                    for ip in ips:
+                        if (ip, jail) in found:
+                            continue
+                        r = con.execute("SELECT timeofban, {} FROM {} WHERE jail = ? AND ip = ? "
+                                        "ORDER BY timeofban DESC LIMIT 1".format(bt, table), (jail, ip)).fetchone()
+                        if r:
+                            found[(ip, jail)] = (r[0], r[1])
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    return found
+
+
+def active_bans(names, banned_now, config=None):
+    """Every address banned right now, newest first."""
+    out, missing = [], {}
+    for name in names:
+        seen = set()
+        for line in client("get", name, "banip", "--with-time").splitlines():
+            m = WITH_TIME.match(line.strip())
+            if not m:
+                continue
+            start, bantime = _ts(m.group(2)), int(m.group(3))
+            out.append({"ip": m.group(1), "jail": name, "start": start, "end": _ends(start, bantime)})
+            seen.add(m.group(1))
+        rest = sorted(banned_now.get(name, set()) - seen)
+        if rest:
+            missing[name] = rest
+    found = db_bans(missing)
+    for name, ips in missing.items():
+        default = ((config or {}).get(name) or {}).get("bantime")
+        for ip in ips:
+            start, bantime = found.get((ip, name), (None, None))
+            out.append({"ip": ip, "jail": name, "start": start,
+                        "end": _ends(start, bantime if bantime is not None else default)})
+    out.sort(key=lambda x: (x["start"] is not None, x["start"] or 0), reverse=True)
+    return out
+
+
+def _gid():
+    try:
+        return grp.getgrnam("swizzin").gr_gid
+    except KeyError:
+        return None
+
+
+def update_ledger():
+    """Copy fail2ban's bans into the all-time ledger. Returns how many were new."""
+    if not os.path.exists(LEDGER):
+        # made 0640 root:swizzin before SQLite writes anything (its journal gets the same mode)
+        os.close(os.open(LEDGER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640))
+        _own_ledger()
+    src = sqlite3.connect("file:{}?mode=ro".format(DB), uri=True, timeout=5)
+    try:
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        led = sqlite3.connect(LEDGER, timeout=10)
+        try:
+            led.execute("PRAGMA journal_mode=DELETE")
+            led.execute("CREATE TABLE IF NOT EXISTS bans (id INTEGER PRIMARY KEY, ip TEXT, jail TEXT, t INTEGER, "
+                        "bantime INTEGER, failures INTEGER, UNIQUE(ip, jail, t))")
+            led.execute("CREATE INDEX IF NOT EXISTS bans_t ON bans(t)")
+            led.execute("CREATE INDEX IF NOT EXISTS bans_ip ON bans(ip)")
+            last = led.execute("SELECT MAX(t) FROM bans").fetchone()[0]
+            since = (last - LEDGER_OVERLAP) if last is not None else None
+            rows = []
+            for table in ("bans", "bips"):
+                if table not in tables:
+                    continue
+                cols = {r[1] for r in src.execute("PRAGMA table_info({})".format(table))}
+                q = "SELECT ip, jail, timeofban, {}, {} FROM {}".format(
+                    "bantime" if "bantime" in cols else "NULL", "data" if "data" in cols else "NULL", table)
+                for ip, jail, t, bantime, extra in src.execute(q + (" WHERE timeofban >= ?" if since is not None else ""),
+                                                               (since,) if since is not None else ()):
+                    if not ip or not jail or t is None:
+                        continue
+                    failures = None
+                    if extra:
+                        try:
+                            failures = json.loads(extra).get("failures")
+                        except (ValueError, TypeError, AttributeError):
+                            pass
+                    rows.append((ip, jail, int(t), bantime, failures if isinstance(failures, int) else None))
+            before = led.total_changes
+            led.executemany("INSERT OR IGNORE INTO bans (ip, jail, t, bantime, failures) VALUES (?, ?, ?, ?, ?)", rows)
+            led.commit()
+            added = led.total_changes - before
+        finally:
+            led.close()
+    finally:
+        src.close()
+    _own_ledger()
+    return added
+
+
+def _own_ledger():
+    # attackers' addresses: the panel's group may read it, nobody else
+    gid = _gid()
+    if gid is not None and os.geteuid() == 0:
+        os.chown(LEDGER, 0, gid)
+    os.chmod(LEDGER, 0o640)
+
+
 def main():
     now = int(time.time())
     data = {"updated": now, "running": False, "jails": [], "recent": [], "bans_24h": 0, "bans_7d": 0}
-    if shutil.which("fail2ban-client"):
+    if shutil.which(CLIENT):
         status = client("status")
         data["running"] = "Jail list" in status
         names = [j.strip() for j in field(status, "Jail list").split(",") if j.strip()]
@@ -111,12 +348,18 @@ def main():
                 "total_failed": int(field(st, "Total failed") or 0),
             })
         data["banned_now"] = sum(j["currently_banned"] for j in data["jails"])
+        data["jail_config"] = config = jail_config(names)
         # which addresses are behind "failing now"
         path = logtarget()
         if path:
-            limits = {j["name"]: (_int(client("get", j["name"], "findtime"), 600), _int(client("get", j["name"], "maxretry"), 5))
-                      for j in data["jails"] if j["currently_failed"]}
+            limits = {}
+            for j in data["jails"]:
+                if j["currently_failed"]:
+                    c = config.get(j["name"]) or {}
+                    limits[j["name"]] = (c.get("findtime") if c.get("findtime") is not None else 600,
+                                         c.get("maxretry") if c.get("maxretry") is not None else 5)
             data["failing"] = failing(path, limits, banned_now, now) if limits else []
+        data["active"] = active_bans(names, banned_now, config)
         if os.path.exists(DB):
             try:
                 con = sqlite3.connect("file:{}?mode=ro".format(DB), uri=True, timeout=5)
@@ -141,6 +384,11 @@ def main():
                 con.close()
             except Exception as e:
                 data["db_error"] = str(e)
+            try:
+                update_ledger()
+            except Exception as e:
+                data["ledger_error"] = str(e)
+    data["ledger"] = os.path.exists(LEDGER)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OUT), prefix=".f2b.")
     try:
