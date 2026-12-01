@@ -842,6 +842,11 @@ swizzin     ALL = (ALL) NOPASSWD: CMNDS, SYSDCMNDS
 EOSUD
     fi
     chmod 440 "$tmp"
+    # sudo-rs (the default sudo on newer Ubuntu) doesn't know the logging settings above and refuses the whole
+    # file; they only keep the panel's sudo calls out of the logs, so the rules go in without them there
+    if ! why=$(visudo -cf "$tmp" 2>&1) && [[ $why == *"unknown setting"* ]]; then
+        sed -i '/^Defaults:swizzin /d' "$tmp"
+    fi
     if ! why=$(visudo -cf "$tmp" 2>&1); then
         rm -f "$tmp"
         echo_warn "Panel sudo rules failed validation; kept the current ones (${why//$'\n'/ })"

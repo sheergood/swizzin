@@ -26,6 +26,11 @@ For the rebuilt panel (swizzin_dashboard sheergood-39 and 40). `box update` adds
 - Each helper gets a sudo rule only once the installed panel uses it, so servers with an older panel keep exactly
   the rules they have.
 
+### Fixed
+- The panel's sudo rules were refused entirely on systems with sudo-rs (the default sudo on newer Ubuntu), because
+  sudo-rs doesn't know the three logging settings at the top of the file. They're now left out there; the rules
+  themselves are the same. The warning also says why visudo refused the rules.
+
 ### Changed
 - Removing the panel also removes the system update state and log. fail2ban settings made in the panel, and the
   ban ledger, stay.

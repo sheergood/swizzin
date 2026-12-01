@@ -494,6 +494,9 @@ Cmnd_Alias   PANELUPG = $S/scripts/panel-upgrade
 
 swizzin     ALL = (root) NOPASSWD: CMNDS, PANELCTL, PANELUPG
 EOF
+# sudo-rs (newer Ubuntu, e.g. GitHub's runners) doesn't know the logging settings: panel_sudoers leaves them out there
+printf 'Defaults:swizzin !logfile\n' > "$T/probe" && chmod 440 "$T/probe"
+visudo -cqf "$T/probe" > /dev/null 2>&1 || sed -i '/^Defaults:swizzin /d' "$T/expected"
 diff "$T/expected" "$S/sudoers.d/panel" || fail "sudo rules changed for a panel that doesn't use the new helpers"
 [[ $(stat -c %a "$S/scripts/panel-f2b") == 700 ]] || fail "an unused helper was made executable for all"
 cat >> "$S/core/f2b.py" << 'EOF'
