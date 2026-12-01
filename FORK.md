@@ -1,8 +1,10 @@
 # sheergood/swizzin
 
 A personal fork of [swizzin/swizzin](https://github.com/swizzin/swizzin) for my seedbox servers.
-All upstream applications, `box` commands and install scripts are kept exactly as upstream —
-the fork only replaces the panel UI and adds the background collectors it reads.
+All upstream applications and `box` commands are kept. The fork replaces the panel UI and adds the
+background collectors it reads, and it changes a few things outside the panel, all listed below: fail2ban
+web jails, the bare-IP rule for servers with a domain, localhost-only Allowed Hosts for the *arr apps,
+Debian 13 fixes for some install scripts, and FileBrowser Quantum as an extra app.
 Licensed under GPL-3.0 like upstream; every change is listed in `CHANGELOG.md` under the
 `sheergood-*` entries.
 
@@ -36,7 +38,10 @@ Licensed under GPL-3.0 like upstream; every change is listed in `CHANGELOG.md` u
    Plain `box update` follows `master` again. The panel always tracks `master` of
    sheergood/swizzin_dashboard but rolls itself back if an update doesn't start.
 3. What `box update` does to protect a live server:
-   - apps are untouched: the fork changes nothing outside the panel
+   - apps keep running as they are: outside the panel, `box update` only adds the fail2ban web jails,
+     the bare-IP rule (servers with a domain) and localhost-only Allowed Hosts (*arr apps that listen
+     only on localhost); each change is tested right away and undone if nginx, fail2ban or the app
+     rejects it
    - SMART / fail2ban / vnstat setup can fail without stopping the update
    - the panel is backed up before switching to the fork, health-checked after every upgrade and
      **rolled back automatically** if it doesn't come up (code and Python packages; that panel
