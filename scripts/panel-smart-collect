@@ -2,54 +2,95 @@
 # swizzin panel — SMART collector
 # Runs as root from swizzin-smart.timer and writes `smartctl -j -a` output for every
 # physical disk to /var/lib/swizzin/smart/<disk>.json, which the unprivileged panel reads.
+# A disk behind a hardware RAID controller is hw-<controller device>-<type>-<n>.json
+# (hw-bus-0-megaraid-0.json), so two controllers' disk 0 don't share a file.
+# The files hold serial numbers: folder 0750, files 0640, root:swizzin (root only without a panel).
+# Every smartctl call has a time limit: a dying disk or a stuck controller is given up on (its
+# last good file is kept) instead of holding the timer up for ever.
 # Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
 
 set -u
-out=/var/lib/swizzin/smart
+out=${SWZ_SMART_DIR:-/var/lib/swizzin/smart}     # tests only: SWZ_SMART_DIR, SWZ_SYSBLOCK, SWZ_SMART_TIMEOUT
+sysblock=${SWZ_SYSBLOCK:-/sys/block}
+limit=${SWZ_SMART_TIMEOUT:-60}                  # seconds per disk
+scan_limit=$(((limit + 1) / 2))                 # for the controller scan
+group=root
+getent group swizzin > /dev/null 2>&1 && group=swizzin
 mkdir -p "$out"
-chmod 755 "$out"
+chown root:"$group" "$out"
+chmod 750 "$out"
+# files from before (0644), and a temporary file left by a run that was killed
+for f in "$out"/*.json; do
+    [[ -e $f ]] || continue
+    chown root:"$group" "$f"
+    chmod 640 "$f"
+done
+find "$out" -maxdepth 1 -type f -name '.*' -mmin +60 -delete 2> /dev/null
 command -v smartctl > /dev/null 2>&1 || exit 0
 
+# read_disk <file name> <smartctl arguments…>: the disk's SMART data into <file name>.json, or nothing
+# (keeping the previous file) when the read fails, the disk is asleep or the time limit runs out
+read_disk() {
+    local name=$1 tmp rc start=$SECONDS
+    shift
+    tmp=$(mktemp "$out/.${name}.XXXXXX") || return 1
+    # -n standby: never spin up a sleeping HDD just to read SMART (keeps the previous file instead)
+    timeout -k 10 "$limit" smartctl -j -a -n standby "$@" > "$tmp" 2> /dev/null
+    rc=$?
+    # exit bits 0-1 = bad args / device open failed or in standby; higher bits are health flags with valid JSON.
+    # 124 once the time limit has passed is `timeout` giving up (a quick 124 is smartctl's own health bits);
+    # 137 (killed) has bit 0 set
+    if ((rc & 3)) || ((rc == 124 && SECONDS - start >= limit)) || [[ ! -s $tmp ]]; then
+        rm -f "$tmp"
+        return 1
+    fi
+    chown root:"$group" "$tmp"
+    chmod 640 "$tmp"
+    mv -f "$tmp" "$out/$name.json"
+}
+
+serial_of() {
+    sed -n 's/^  "serial_number": "\(.*\)",\{0,1\}$/\1/p' "$1" 2> /dev/null | head -n 1
+}
+
+declare -A serials
 seen=" "
-for dev in /sys/block/*; do
+for dev in "$sysblock"/*; do
     name=${dev##*/}
     case $name in loop* | ram* | zram* | dm-* | md* | sr* | fd* | nbd*) continue ;; esac
     [[ -e $dev/device ]] || continue
     seen+="$name.json "
-    tmp=$(mktemp "$out/.${name}.XXXXXX")
-    # -n standby: never spin up a sleeping HDD just to read SMART (keeps the previous file instead)
-    smartctl -j -a -n standby "/dev/$name" > "$tmp" 2> /dev/null
-    rc=$?
-    # exit bits 0-1 = bad args / device open failed or in standby; higher bits are health flags with valid JSON
-    if ((rc & 3)) || [[ ! -s $tmp ]]; then
-        rm -f "$tmp"
-        continue
-    fi
-    chmod 644 "$tmp"
-    mv -f "$tmp" "$out/$name.json"
+    read_disk "$name" "/dev/$name"
+    s=$(serial_of "$out/$name.json")
+    [[ -n $s ]] && serials[$s]=1
 done
 
 # physical disks behind hardware RAID controllers (MegaRAID/PERC, HP Smart Array, Adaptec, Areca, 3ware, …):
 # the OS only sees the controller's virtual volume, so ask smartctl which pass-through devices exist.
+scan=$(timeout -k 5 "$scan_limit" smartctl --scan-open 2> /dev/null)
+rc=$?
+scan_ok=1
+((rc == 124 || rc == 137)) && scan_ok=0         # timed out: the list may be incomplete
 while read -r dev flag dtype _; do
     [[ $flag == "-d" ]] || continue
     case $dtype in megaraid,* | cciss,* | aacraid,* | areca,* | 3ware,* | hpt,* | sssraid,*) ;; *) continue ;; esac
-    name="hw-${dtype//,/-}"
-    name=${name//\//-}
-    seen+="$name.json "
-    tmp=$(mktemp "$out/.${name}.XXXXXX")
-    smartctl -j -a -n standby -d "$dtype" "$dev" > "$tmp" 2> /dev/null
-    rc=$?
-    if ((rc & 3)) || [[ ! -s $tmp ]]; then
-        rm -f "$tmp"
-        continue
+    name="hw-${dev#/dev/}-${dtype}"
+    name=${name//[^A-Za-z0-9._-]/-}
+    read_disk "$name" -d "$dtype" "$dev"
+    s=$(serial_of "$out/$name.json")
+    if [[ -n $s && -n ${serials[$s]:-} ]]; then
+        continue                                # a disk already listed (also a /dev/sdX, or a second path)
     fi
-    chmod 644 "$tmp"
-    mv -f "$tmp" "$out/$name.json"
-done < <(smartctl --scan-open 2> /dev/null)
+    [[ -n $s ]] && serials[$s]=1
+    seen+="$name.json "
+done <<< "$scan"
 
-# forget disks that were removed
+# forget disks that were removed (and files under an older name); when the controller scan timed out,
+# keep the RAID disks' last files rather than forget them
 for f in "$out"/*.json; do
     [[ -e $f ]] || continue
-    [[ $seen == *" ${f##*/} "* ]] || rm -f "$f"
+    n=${f##*/}
+    [[ $seen == *" $n "* ]] && continue
+    [[ $scan_ok == 0 && $n == hw-* ]] && continue
+    rm -f "$f"
 done
