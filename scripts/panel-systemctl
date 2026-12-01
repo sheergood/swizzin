@@ -5,6 +5,9 @@
 # file, so anyone who took over the panel process could start their own unit as root. This wrapper
 # accepts only the five actions and a plain unit name (no paths, no options), and never touches the
 # units the server needs to stay reachable.
+# Template units (name@instance) whose instance is a system account are refused too: most swizzin
+# templates run as User=%i (autobrr@, qbittorrent@, rtorrent@, deluged@, flood@, rclone@...), so
+# "start autobrr@root" would run that app, and whatever its config makes it do, as root.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -37,6 +40,7 @@ case "$base" in
         networking | NetworkManager* | ifup@* | ifupdown* | networkd-dispatcher | resolvconf | wpa_supplicant* | netplan* | \
         cron | sudo | polkit | ufw | nftables | iptables | netfilter-persistent | fail2ban | \
         rescue | emergency | halt | poweroff | reboot | kexec | ctrl-alt-del | user@* | user-runtime-dir@* | \
+        debug-shell | autovt@* | \
         rsyslog | auditd | apparmor | chrony | chronyd | ntp | ntpsec | mdmonitor | mdadm* | lvm2-* | multipathd | \
         swizzin-upgrade-* | swizzin-f2b | swizzin-host | swizzin-smart | swizzin-updates)
         echo "panel-systemctl: $unit is managed outside the panel" >&2
@@ -44,6 +48,22 @@ case "$base" in
         ;;
     *) ;;
 esac
+if [[ $base == *@* ]]; then
+    # systemd takes the instance after the first @; User=%i accepts a name or a numeric uid. Only
+    # people's accounts (uid 1000-60000, the login.defs range) may be an instance that names an
+    # account; one that isn't an account at all (wg-quick@wg0) is fine.
+    instance=${base#*@}
+    uid=""
+    if [[ $instance =~ ^[0-9]+$ ]]; then
+        uid=0
+    elif ent=$(getent passwd -- "$instance" 2> /dev/null); then
+        uid=$(cut -d: -f3 <<< "$ent")
+    fi
+    if [[ -n $uid ]] && ! ((${#uid} <= 5 && 10#$uid >= 1000 && 10#$uid <= 60000)); then
+        echo "panel-systemctl: $unit would run as the system account '$instance'" >&2
+        exit 3
+    fi
+fi
 if [[ $action == enable || $action == disable ]]; then
     exec systemctl "$action" --now -- "$unit"
 fi
