@@ -11,8 +11,10 @@
 # install a new major version (the admin confirmed it). U is the panel user, recorded in the history.
 # Upgrades and rollbacks refuse while another one or a box command is running, then run as their own
 # systemd job (panel-upgrade-run), so they finish even if the panel restarts; "started" is printed and
-# the command returns at once. Torrent clients and their web UIs are never upgraded here.
-# Exit codes: 0 ok, 2 bad request, 3 not installed, 4 busy, 5 held, 6 can't roll back.
+# the command returns at once. Torrent clients and their web UIs are never upgraded here. The update
+# check leaves an app alone while its upgrade or rollback job runs (panel-upgrade-lib, .job-<app>.lock).
+# Exit codes: 0 ok, 1 failed (hold/release; the reason is printed, nothing changed), 2 bad request,
+# 3 not installed, 4 busy, 5 held, 6 can't roll back.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 lib=/etc/swizzin/scripts/panel-upgrade-lib
@@ -81,12 +83,23 @@ fi
 
 case "$action" in
     hold)
-        L hold "$app" "${byarg[@]}"
+        if ! err=$(L hold "$app" "${byarg[@]}" 2>&1 > /dev/null); then
+            err=${err##*$'\n'}
+            echo "panel-upgrade: couldn't hold ${app}: ${err:-unknown error}" >&2
+            exit 1
+        fi
         echo held
         exit 0
         ;;
     release)
-        L release "$app" "${byarg[@]}" || true
+        rc=0
+        err=$(L release "$app" "${byarg[@]}" 2>&1 > /dev/null) || rc=$?
+        # 3: it wasn't held, so its updates are offered already
+        if ((rc != 0 && rc != 3)); then
+            err=${err##*$'\n'}
+            echo "panel-upgrade: couldn't release ${app}: ${err:-unknown error}" >&2
+            exit 1
+        fi
         echo released
         exit 0
         ;;

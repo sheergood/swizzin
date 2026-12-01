@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # Tests for scripts/panel-upgrade-lib: rollback copies (program + data, read and written as the files'
 # owner), the symlink and ownership tricks a user on a shared box could try, the update history,
-# holds, and the *arr update flow against a fake Servarr API.
+# holds, the update check leaving a running job alone, and the *arr update flow against a fake Servarr API.
 # Needs root (it creates two throwaway users); run on a throwaway machine:  sudo python3 test-upgrade-lib.py
+import contextlib
+import fcntl
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pwd
@@ -189,6 +192,107 @@ class Autobrr(Base):
         self.assertEqual(read(self.F("/etc/victim")), "KEEP")
         self.assertFalse(os.path.exists(self.F("/etc/autobrr.db")))
 
+    def other_user_home(self):
+        self.lib.swizzin_users = lambda: [U1, U2]
+        home2 = self.F("/home/" + U2)
+        os.makedirs(home2)
+        os.chown(home2, self.u2.pw_uid, self.u2.pw_gid)
+        return home2
+
+    def assert_u1_files_kept(self):
+        for f in ("autobrr.db", "autobrr.db-wal", "config.toml"):
+            self.assertTrue(os.path.isfile(os.path.join(self.cfg, f)), f + " of the other user was removed")
+
+    def test_absent_folder_swapped_for_symlink_to_another_users_is_not_emptied(self):
+        # U2 had no autobrr settings when the copy was taken, then points ~/.config/autobrr at U1's:
+        # putting the copy back must not remove U1's database (as U1) for "not having been there"
+        home2 = self.other_user_home()
+        complete, why = self.lib.snap_save("autobrr", "new")
+        self.assertTrue(complete, why)
+        os.makedirs(home2 + "/.config")
+        os.chown(home2 + "/.config", self.u2.pw_uid, self.u2.pw_gid)
+        os.symlink(self.cfg, home2 + "/.config/autobrr")
+        os.lchown(home2 + "/.config/autobrr", self.u2.pw_uid, self.u2.pw_gid)
+        ok, why = self.lib.snap_restore("autobrr", "new")
+        self.assertFalse(ok)
+        self.assert_u1_files_kept()
+
+    def test_empty_folder_swapped_for_symlink_to_another_users_is_not_emptied(self):
+        home2 = self.other_user_home()
+        os.makedirs(home2 + "/.config/autobrr")
+        own_tree(home2 + "/.config", self.u2)
+        self.lib.snap_save("autobrr", "new")
+        os.rmdir(home2 + "/.config/autobrr")
+        os.symlink(self.cfg, home2 + "/.config/autobrr")
+        os.lchown(home2 + "/.config/autobrr", self.u2.pw_uid, self.u2.pw_gid)
+        ok, why = self.lib.snap_restore("autobrr", "new")
+        self.assertFalse(ok)
+        self.assert_u1_files_kept()
+
+    def test_file_that_appeared_since_the_copy_is_removed_by_its_owner(self):
+        self.lib.snap_save("autobrr", "new")
+        put(self.cfg + "/autobrr.db-shm", "newer", self.u1, 0o600)
+        ok, why = self.lib.snap_restore("autobrr", "new")
+        self.assertTrue(ok, why)
+        self.assertFalse(os.path.exists(self.cfg + "/autobrr.db-shm"))
+
+    def test_no_space_means_no_half_copy_and_says_how_much(self):
+        self.lib._free = lambda path: 50 * 1048576
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.lib.main(["snap-save", "autobrr", "new"])
+        self.assertEqual(rc, 4)
+        last = out.getvalue().strip().splitlines()[-1]
+        self.assertIn("not enough free space for a safe update", last)
+        self.assertIn("50 MB is free", last)
+        meta = self.lib.snap_meta("autobrr", "new")
+        self.assertEqual((meta["complete"], meta["missing"]), (False, "space"))
+        self.assertEqual(os.listdir(self.lib.slot_dir("autobrr", "new")), ["meta.json"])
+
+    def test_upgrade_that_changed_nothing_keeps_the_previous_copy(self):
+        self.lib.snap_save("autobrr", "new")
+        self.upgrade()
+        self.lib.snap_keep("autobrr", "1.0", "1.1")
+        self.lib.snap_save("autobrr", "new")                   # the next "upgrade" leaves the program as it is
+        self.assertTrue(self.lib.snap_same("autobrr", "new"))
+        self.assertFalse(self.lib.snap_keep("autobrr", "1.1", "1.1"))
+        self.assertFalse(self.lib.snap_meta("autobrr", "new"))
+        rb = self.lib.read_json(os.path.join(self.base, "rollback.json"), {})
+        self.assertEqual((rb["autobrr"]["previous"], rb["autobrr"]["current"]), ("1.0", "1.1"))
+        self.lib.snap_check("autobrr")
+        self.assertTrue(self.lib.snap_restore("autobrr", "last")[0])
+        self.assertEqual(read(self.F("/usr/bin/autobrr")), "prog-old")
+
+    def test_update_check_leaves_a_running_rollback_alone(self):
+        self.lib.snap_save("autobrr", "new")
+        self.upgrade()
+        self.lib.snap_keep("autobrr", "1.0", "1.1")
+        put(self.F("/usr/bin/autobrr"), "prog-old", mode=0o755)        # a rollback half way
+        fd = os.open(os.path.join(self.base, ".job-autobrr.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)                                  # as panel-upgrade-run holds it
+        try:
+            self.assertFalse(self.lib.note_detected("autobrr", "1.1", "1.0"))
+        finally:
+            os.close(fd)
+        self.assertTrue(self.lib.snap_meta("autobrr", "last"))
+        self.assertEqual(self.lib.history_entries(), [])
+        # with no job running, a change nobody recorded is one made outside the panel
+        self.assertTrue(self.lib.note_detected("autobrr", "1.1", "1.0"))
+        self.assertFalse(self.lib.snap_meta("autobrr", "last"))
+        self.assertEqual(self.lib.history_entries()[0]["message"], "Changed outside the panel")
+
+    def test_the_panels_own_upgrade_is_not_an_outside_change(self):
+        # the job couldn't tell the new version, so the history doesn't name it: the program still being
+        # the one the panel installed says enough
+        self.lib.snap_save("autobrr", "new")
+        self.upgrade()
+        self.lib.snap_keep("autobrr", "1.0", "")
+        self.assertFalse(self.lib.note_detected("autobrr", "1.0", "1.1"))
+        self.assertTrue(self.lib.snap_meta("autobrr", "last"))
+        put(self.F("/usr/bin/autobrr"), "prog-newer", mode=0o755)      # then someone updates it by hand
+        self.assertTrue(self.lib.note_detected("autobrr", "1.1", "1.2"))
+        self.assertFalse(self.lib.snap_meta("autobrr", "last"))
+
     def test_program_in_a_user_writable_folder_is_handled_as_that_user(self):
         os.chmod(self.F("/usr/bin"), 0o777)       # nonsense setup: root must not write there as root
         complete, _ = self.lib.snap_save("autobrr", "new")
@@ -241,6 +345,19 @@ class Servarr(Base):
         self.assertEqual(con.execute("select v from t").fetchone()[0], "old")
         con.close()
         self.assertTrue(self.lib.snap_verify("prowlarr", "last"))
+
+    def test_newer_journal_is_never_replayed_into_the_restored_database(self):
+        complete, reason = self.lib.snap_save("prowlarr", "new")
+        self.assertTrue(complete, reason)
+        put(self.db + "-wal", "journal of a newer version", self.u1, 0o600)
+        put(self.db + "-shm", "x", self.u1, 0o600)
+        ok, why = self.lib.snap_restore("prowlarr", "new")
+        self.assertTrue(ok, why)
+        self.assertFalse(os.path.exists(self.db + "-wal"))
+        self.assertFalse(os.path.exists(self.db + "-shm"))
+        con = sqlite3.connect(self.db)
+        self.assertEqual(con.execute("select v from t").fetchone()[0], "old")
+        con.close()
 
 
 class Packages(Base):
@@ -301,6 +418,7 @@ class History(Base):
         self.assertTrue(self.lib.release("autobrr", U1))
         self.assertNotIn("autobrr", self.lib.holds())
         self.assertFalse(self.lib.release("autobrr", U1))
+        self.assertEqual(self.lib.main(["release", "autobrr"]), 3)       # wasn't held: not an error
         acts = [e["action"] for e in self.lib.history_entries()]
         self.assertEqual(acts[:2], ["release", "hold"])
 
