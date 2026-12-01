@@ -50,7 +50,7 @@ jobs:
           sudo systemctl stop nginx || true
           shellcheck -S warning -x sources/functions/servarr_hosts scripts/update/servarr-hosts.sh .github/scripts/test-servarr-hosts.sh
           sudo bash .github/scripts/test-servarr-hosts.sh
-      - name: bare-IP rule (domains and loopback served, bare IPv4/IPv6 closed, opt-out works)
+      - name: bare-IP rule (no domain -> all served; domain -> public IPv4/IPv6 closed, LAN served; opt-out works)
         run: |
           shellcheck -S warning -x sources/functions/bare_ip scripts/update/nginx-bare-ip.sh .github/scripts/test-bare-ip.sh
           sudo bash .github/scripts/test-bare-ip.sh
