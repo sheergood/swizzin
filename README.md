@@ -55,8 +55,10 @@ sudo box update
   - temperatures of the CPU, board, chipset, memory, drives and the server's controller (IPMI), over
     up to 30 days;
   - app updates with history, one-step rollback and version holds.
-- **Security:** fail2ban jails for the panel, nginx logins, File Browser and scanners. Requests to the
-  bare server IP are refused, and Sonarr, Radarr, Prowlarr and Lidarr answer only to localhost (Allowed Hosts).
+- **Security:** fail2ban jails for the panel, nginx logins, File Browser and scanners. On a server with a
+  domain, requests to its public IP are refused (LAN and Tailscale addresses, and servers without a
+  domain, keep working). Sonarr, Radarr, Prowlarr and Lidarr that listen only on localhost answer only
+  to localhost (Allowed Hosts).
 - **Debian 13 support,** with fixes for Deluge, qBittorrent and the .NET apps.
 - **Safe upstream updates:** changes from swizzin wait 7 days and must pass CI and real installs on
   Debian 12 and 13; anything touching the apps you run also waits for your approval. See [FORK.md](FORK.md).
