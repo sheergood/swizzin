@@ -190,6 +190,11 @@ if [[ -f /install/.vsftpd.lock ]]; then
     systemctl restart vsftpd
 fi
 
+# the server has a domain now: requests to its public IP get no answer (see sources/functions/bare_ip)
+#shellcheck source=sources/functions/bare_ip
+. /etc/swizzin/sources/functions/bare_ip
+(bare_ip_apply) || echo_warn "Couldn't apply the bare-IP rule; nginx is unchanged"
+
 systemctl reload nginx
 
 echo_success "Letsencrypt installed"
