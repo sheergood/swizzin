@@ -126,6 +126,13 @@ jobs:
           python3 -W error::ResourceWarning .github/scripts/test-metrics-collect.py
           shellcheck -S warning -x .github/scripts/test-metrics-setup.sh
           sudo --preserve-env=CI bash .github/scripts/test-metrics-setup.sh
+      - name: fail2ban record (every active ban, jail settings, all-time ledger; then against a real fail2ban server)
+        run: |
+          python3 -m pyflakes scripts/panel-f2b-collect .github/scripts/test-f2b-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-f2b-collect .github/scripts/test-f2b-collect.py; }
+          python3 -W error::ResourceWarning .github/scripts/test-f2b-collect.py    # fail2ban's own Python package is installed by now
+          shellcheck -S warning -x .github/scripts/test-f2b-live.sh
+          sudo systemctl stop fail2ban 2> /dev/null || true                          # the test runs its own server
+          sudo bash .github/scripts/test-f2b-live.sh
       - name: SMART collector (time limits, two RAID controllers, files only the panel can read)
         run: |
           shellcheck -S warning -x scripts/panel-smart-collect .github/scripts/test-smart-collect.sh
