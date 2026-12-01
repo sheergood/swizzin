@@ -36,7 +36,7 @@ jobs:
       - name: shellcheck the panel's update scripts (warnings too)
         run: shellcheck -S warning -x scripts/panel-upgrade scripts/panel-upgrade-run
       - name: python collectors
-        run: python3 -m py_compile scripts/panel-f2b-known-ip scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect
+        run: python3 -m py_compile scripts/panel-f2b-known-ip scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect scripts/panel-metrics-collect
       - name: update check (all sources faked)
         run: python3 .github/scripts/test-panel-updates.py && python3 .github/scripts/test-f2b-collect.py
       - name: fail2ban web jails (config accepted, filters match only attacks, admin ignoreip kept, 8-day history)
@@ -153,6 +153,19 @@ jobs:
           python3 -W error::ResourceWarning .github/scripts/test-sensors-collect.py
           sudo python3 .github/scripts/test-sensors-collect.py
           sudo bash .github/scripts/test-sensors-setup.sh
+      - name: metrics history (5-second readings, minute/hour/day roll-ups, keep times, resets, clock jumps, database lost or busy, the real service)
+        run: |
+          python3 -m pyflakes scripts/panel-metrics-collect .github/scripts/test-metrics-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-metrics-collect .github/scripts/test-metrics-collect.py; }
+          python3 -W error::ResourceWarning .github/scripts/test-metrics-collect.py
+          shellcheck -S warning -x .github/scripts/test-metrics-setup.sh
+          sudo --preserve-env=CI bash .github/scripts/test-metrics-setup.sh
+      - name: fail2ban record (every active ban, jail settings, all-time ledger; then against a real fail2ban server)
+        run: |
+          python3 -m pyflakes scripts/panel-f2b-collect .github/scripts/test-f2b-collect.py 2> /dev/null || { pip install -q pyflakes && python3 -m pyflakes scripts/panel-f2b-collect .github/scripts/test-f2b-collect.py; }
+          python3 -W error::ResourceWarning .github/scripts/test-f2b-collect.py    # fail2ban's own Python package is installed by now
+          shellcheck -S warning -x .github/scripts/test-f2b-live.sh
+          sudo systemctl stop fail2ban 2> /dev/null || true                          # the test runs its own server
+          sudo bash .github/scripts/test-f2b-live.sh
       - name: SMART collector (time limits, two RAID controllers, files only the panel can read)
         run: |
           shellcheck -S warning -x scripts/panel-smart-collect .github/scripts/test-smart-collect.sh
