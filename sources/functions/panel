@@ -578,20 +578,65 @@ function panel_healthy() {
     return 1
 }
 
-# Restart the panel and roll /opt/swizzin back to $1 (a commit) if it doesn't come up.
+# The panel's Python environment, and where a panel commit that didn't start is remembered
+PANEL_VENV=${PANEL_VENV:-/opt/.venv/swizzin}
+PANEL_FAILED=${PANEL_FAILED:-/var/lib/swizzin/panel-failed-commit}
+
+# Saves the exact package set of the panel's venv (pip freeze) to a new temp file and prints its path;
+# prints nothing if pip can't.
+function panel_pip_snapshot() {
+    local f
+    f=$(mktemp /tmp/swizzin-panel-pip.XXXXXX) || return 0
+    if "$PANEL_VENV/bin/pip" freeze > "$f" 2>> "${log:-/dev/null}" && [[ -s $f ]]; then
+        echo "$f"
+    else
+        rm -f "$f"
+    fi
+}
+
+# package names of pip freeze output on stdin, normalised (lowercase, - for _ and .)
+function _panel_pip_names() {
+    sed -nE 's/^([A-Za-z0-9][A-Za-z0-9._-]*)[[:space:]]*(==| @ ).*/\1/p' | tr 'A-Z_.' 'a-z--' | sort -u
+}
+
+# Puts the panel's venv back to snapshot $1: those exact versions, and packages that weren't there are
+# removed. Never fatal.
+function panel_pip_restore() {
+    local frozen=$1 extra
+    [[ -s $frozen ]] || return 0
+    if ! "$PANEL_VENV/bin/pip" install -q -r "$frozen" >> "${log:-/dev/null}" 2>&1; then
+        echo_warn "Couldn't reinstall the panel's previous Python packages; see ${log:-the box log}"
+    fi
+    extra=$(comm -13 <(_panel_pip_names < "$frozen") <("$PANEL_VENV/bin/pip" freeze 2> /dev/null | _panel_pip_names))
+    if [[ -n $extra ]]; then
+        # shellcheck disable=SC2086 # one name per word
+        "$PANEL_VENV/bin/pip" uninstall -y -q $extra >> "${log:-/dev/null}" 2>&1 || true
+    fi
+    chown -R swizzin: "$PANEL_VENV" 2> /dev/null || true
+    return 0
+}
+
+# Restart the panel and roll /opt/swizzin back to $1 (a commit) if it doesn't come up. $2 (optional) is
+# a panel_pip_snapshot taken before the new requirements were installed: the rollback puts those
+# packages back too, so a dependency bump can't keep the old code from starting. The commit that
+# failed is remembered in $PANEL_FAILED so box update doesn't try it again (scripts/upgrade/panel.sh).
 function panel_restart_or_rollback() {
-    local previous=$1 current
+    local previous=$1 frozen=${2:-} current
     current=$(panel_git rev-parse HEAD 2> /dev/null)
     systemctl restart panel
     if panel_healthy; then
+        rm -f "$PANEL_FAILED"
         return 0
     fi
     if [[ -n $previous && $previous != "$current" ]]; then
         echo_warn "Panel did not start on ${current:0:7}; rolling back to ${previous:0:7}"
+        mkdir -p "$(dirname "$PANEL_FAILED")"
+        echo "$current" > "$PANEL_FAILED"
         cp -a /opt/swizzin/core/custom /tmp/swizzin-custom.$$ 2> /dev/null
         panel_git reset -q --hard "$previous" >> ${log} 2>&1
         cp -a /tmp/swizzin-custom.$$/. /opt/swizzin/core/custom/ 2> /dev/null
         rm -rf /tmp/swizzin-custom.$$
+        panel_pip_restore "$frozen"
         systemctl restart panel
         if panel_healthy; then
             echo_warn "Panel rolled back and running. Check: journalctl -u panel -n 80"

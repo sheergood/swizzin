@@ -115,6 +115,10 @@ jobs:
           python3 -W error::ResourceWarning .github/scripts/test-sensors-collect.py
           sudo python3 .github/scripts/test-sensors-collect.py
           sudo bash .github/scripts/test-sensors-setup.sh
+      - name: panel rollback (code and Python packages back, failed commit remembered)
+        run: |
+          shellcheck -S warning -x .github/scripts/test-panel-rollback.sh
+          bash .github/scripts/test-panel-rollback.sh
       - name: rollback copies, history, holds and *arr updates (as root, with the symlink tricks a user could try)
         run: |
           pip install -q pyflakes 2> /dev/null || true
