@@ -2,7 +2,8 @@
 # FileBrowser Quantum installer for swizzin (sheergood fork)
 # https://github.com/gtsteffaniak/filebrowser — the maintained successor to File Browser.
 #
-# Runs as the master user on a private unix socket, reached through nginx at /fbquantum/. Like the
+# Runs as the master user on a private unix socket (only nginx's user may open it, through the
+# fbquantum-sock group), reached through nginx at /fbquantum/. Like the
 # original File Browser it has its own login page (your swizzin username and password), separate from
 # the dashboard. Share links (/fbquantum/public/) are public.
 
@@ -29,6 +30,10 @@ _install() {
 
 _config() {
     echo_progress_start "Configuring FileBrowser Quantum"
+    if ! fbquantum_socket_group >> "$log" 2>&1; then
+        echo_error "Could not set up the ${FBQ_SOCK_GROUP} group for FileBrowser Quantum's socket"
+        exit 1
+    fi
     fbquantum_write_config "$username" "$confdir"
     if ! fbquantum_set_account "$username" "$confdir" "$password" >> "$log" 2>&1; then
         echo_error "Could not create the FileBrowser Quantum user"
@@ -56,7 +61,7 @@ _nginx() {
         echo_error "nginx rejected the FileBrowser Quantum config; it was removed again. See: nginx -t"
         exit 1
     fi
-    systemctl reload nginx
+    systemctl reload nginx    # also gives nginx's workers the socket's group
     echo_progress_done
 }
 
