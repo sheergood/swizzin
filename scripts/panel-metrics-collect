@@ -35,7 +35,9 @@
 # Readings are kept in memory and written every 15 seconds (and on stop), so the disk sees four small writes
 # a minute. It copes with:
 #   - the clock jumping: rates come from the monotonic clock, rows stamped more than an hour ahead (written
-#     while the clock was wrong) are dropped, and the roll-ups carry on from what is left
+#     while the clock was wrong) are dropped, and the roll-ups carry on from what is left. A clock before
+#     2025 (a board without a battery-backed clock, before NTP) is surely wrong: nothing is written or
+#     dropped until it's right, so the whole history isn't taken for "the future"
 #   - counters going backwards (a reset, a wrap, a re-plugged disk or re-created interface): that reading is
 #     skipped; the CPU's idle and iowait counters may step back a little on tickless kernels (proc(5)), which
 #     counts as no time rather than a reset
@@ -57,6 +59,7 @@ STEP = max(1, int(os.environ.get("SWZ_METRICS_STEP", "5")))     # seconds betwee
 FLUSH = max(1, int(os.environ.get("SWZ_METRICS_FLUSH", "15")))  # seconds between database writes
 VERSION = "1"
 SKEW = 3600                     # a time further ahead than this was written with a wrong clock
+MIN_TIME = 1735689600           # 2025-01-01: a clock before this is wrong
 RAW_KEEP = 48 * 3600
 TIERS = (("m1", 60, 30 * 86400), ("h1", 3600, 400 * 86400), ("d1", 86400, None))
 MAX_GAP = max(60, 12 * STEP)    # two readings further apart than this (a stall, a suspend) give no rates
@@ -262,7 +265,7 @@ class Collector:
         self.prev = cur
         self.ncpu = cur["ncpu"] or self.ncpu
         self.iface = cur["iface"]
-        if row is not None:
+        if row is not None and t >= MIN_TIME:
             row["t"] = t
             self.buf.append(row)
             del self.buf[:-MAX_BUF]
@@ -375,6 +378,8 @@ class Collector:
         """Write the readings kept in memory, close the buckets that are complete, trim once a minute."""
         self.flushed = self.mono()
         now = int(self.clock())
+        if now < MIN_TIME:
+            return False
         try:
             if self.con is None or not self._still_there():
                 self.open()
