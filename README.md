@@ -9,17 +9,27 @@
   <a href="https://github.com/sheergood/swizzin/actions/workflows/fork-ci.yml"><img src="https://github.com/sheergood/swizzin/actions/workflows/fork-ci.yml/badge.svg?branch=master" alt="fork CI"></a>
   <a href="https://github.com/sheergood/swizzin/actions/workflows/os-check.yml"><img src="https://github.com/sheergood/swizzin/actions/workflows/os-check.yml/badge.svg" alt="real installs on Debian 12 and 13"></a>
   <img src="https://img.shields.io/badge/lint-ShellCheck%20%C2%B7%20pyflakes-4c9a2a" alt="ShellCheck and pyflakes">
-  <img src="https://img.shields.io/badge/Debian-11%20%7C%2012%20%7C%2013-a81d33?logo=debian&logoColor=white" alt="Debian 11, 12, 13">
+  <img src="https://img.shields.io/badge/Debian-12%20%7C%2013-a81d33?logo=debian&logoColor=white" alt="Debian 12, 13">
+  <img src="https://img.shields.io/badge/status-beta-orange" alt="beta">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/sheergood/swizzin" alt="GPL-3.0"></a>
   <img src="https://img.shields.io/github/last-commit/sheergood/swizzin/master" alt="last commit">
 </p>
 
 A fork of [swizzin](https://github.com/swizzin/swizzin), the light, modular seedbox installer. Every
 app, `box` command and install script from swizzin is kept. The fork adds a rebuilt web panel and
-server-side safety, and it tests every change on real installs before it reaches `master`.
+server-side safety. Every change passes CI before it reaches `master`, and full test installs on real
+apps run every week, before the fork's own updates are merged and before any upstream update is taken in.
 
-**Runs on** Debian 11, 12 and 13 (Trixie), and Ubuntu 20.04, 22.04 and 24.04. Debian 12 and 13 get a
-full test install every week, before any upstream update is taken in, and for each fork release.
+> [!WARNING]
+> **Beta.** This fork is maintained by one person and changes often. Installs and `box update` take
+> the current `master`; there are no versioned releases yet. Only Debian 12 and 13 are tested by the
+> fork. Try it on a spare server first, and back up before switching a server you rely on.
+
+- **Tested:** Debian 12 and 13 (Trixie). A full install with real apps, then `box update`, then real app
+  update and rollback cycles.
+- **Should work, not tested by the fork:** Ubuntu 22.04 and 24.04. Upstream swizzin supports them, and
+  the fork changes little outside the panel.
+- **Not recommended:** Debian 11 and Ubuntu 20.04, which no longer get standard security updates.
 
 ## Install
 
@@ -29,7 +39,11 @@ As root (`sudo -i` or `su -`):
 bash <(curl -sL https://raw.githubusercontent.com/sheergood/swizzin/master/setup.sh)
 ```
 
-An existing swizzin server can switch to the fork; nothing else on it changes:
+An existing swizzin server can switch to the fork. Your apps and their settings stay as they are;
+`box update` then replaces the panel and adds the fork's background jobs, fail2ban web jails, the
+bare-IP rule (only on a server with a domain) and localhost-only Allowed Hosts for Sonarr, Radarr,
+Prowlarr and Lidarr (only when they listen on localhost). [FORK.md](FORK.md#rollback) shows how to go
+back.
 
 ```bash
 sudo git -C /etc/swizzin remote set-url origin https://github.com/sheergood/swizzin.git
@@ -86,7 +100,7 @@ Every push runs [fork CI](https://github.com/sheergood/swizzin/actions/workflows
 [os-check](https://github.com/sheergood/swizzin/actions/workflows/os-check.yml) does a full install on
 Debian 12 and 13 with real apps, then runs `box update`, checks every service and page, and runs
 real update and rollback cycles. It runs every Sunday, on every upstream update before it reaches
-`master`, and for each fork release; its badge shows the latest run on `master`.
+`master`, and before the fork's own updates are merged; its badge shows the latest run on `master`.
 
 ## More
 
@@ -94,8 +108,9 @@ real update and rollback cycles. It runs every Sunday, on every upstream update 
 - [CHANGELOG.md](CHANGELOG.md): every fork change, newest first.
 - [swizzin.ltd](https://swizzin.ltd/getting-started): upstream documentation for the apps and `box`.
 
-Problems with the fork go to [this repository's issues](https://github.com/sheergood/swizzin/issues),
-not to upstream's Discord.
+There's no public support for the fork yet (issues are closed). Please don't take problems with
+the fork to upstream's Discord or issue tracker either: they can't help with the fork's changes. To
+leave the fork, see [FORK.md](FORK.md#rollback).
 
 ## Credits and licence
 
