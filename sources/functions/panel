@@ -374,7 +374,9 @@ function panel_updates_remove() {
 #                       counts once; only guessing different passwords adds up.
 #   swizzin-nginx-auth  10 wrong passwords for apps behind nginx's login (Sonarr, Radarr, ...) in
 #                       10 min (fail2ban's stock nginx-http-auth filter: a first visit without a
-#                       password never counts)
+#                       password never counts). An address that signed in at that same page in the
+#                       last 24 h isn't counted: a tab still polling with an old password after a
+#                       password change (scripts/panel-f2b-known-ip)
 #   swizzin-filebrowser 8 wrong passwords in 10 min at Filebrowser's or FileBrowser Quantum's own
 #                       login page (they don't use nginx's login; seen in nginx's access log)
 #   swizzin-scan        2 requests in 1 h for well-known attack paths at the root of the site
@@ -463,6 +465,9 @@ EOFILTER
         _f2b_jail swizzin-panel swizzin-panel "$PANEL_AUTH_LOG" 8 10m 1h
         if [[ $nginx_jails == yes ]]; then
             _f2b_jail swizzin-nginx-auth nginx-http-auth /var/log/nginx/error.log 10 10m 1h
+            # a tab still polling with an old password isn't an attack: see scripts/panel-f2b-known-ip
+            printf 'ignorecommand = /usr/bin/python3 -I /etc/swizzin/scripts/panel-f2b-known-ip <ip>\n'
+            printf 'ignorecache = key="<ip>", max-count=200, max-time=5m\n'
             _f2b_jail swizzin-filebrowser swizzin-filebrowser /var/log/nginx/access.log 8 10m 1h
             _f2b_jail swizzin-scan swizzin-scan /var/log/nginx/access.log 2 1h 1d
         fi

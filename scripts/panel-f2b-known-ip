@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+# fail2ban's ignorecommand for the swizzin-nginx-auth jail (sources/functions/panel):
+#   panel-f2b-known-ip <ip>      exit 0 = don't count this failure, 1 = count it as usual
+#
+# A browser tab still using an old password (after `box chpasswd`, or a password changed elsewhere) keeps
+# polling with it, and nginx writes "password mismatch" for every poll: 10 in 10 minutes banned the
+# person's own address from the whole site. nginx's log doesn't show the password, so a stale password
+# and someone guessing look the same, except for one thing: the person signed in at that same page.
+#
+# So an address is let off only when, in the last 24 hours, it got a real answer (not 401) as a named
+# user at a page where nginx's own login turned it down (the error log's "password mismatch" / "was not
+# found" lines name the page). Such a page is behind nginx's login, so that answer needed the right
+# password: an attacker can't make one, and sending a made-up Authorization header to a page without
+# nginx's login (which nginx logs with that user name) doesn't count, because no login failure was
+# ever logged there. Reads only the current and the last rotated nginx logs, and at most their last
+# 64 MiB, so it stays quick whatever their size.
+# Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
+import ipaddress
+import os
+import re
+import sys
+import time
+from datetime import datetime
+
+LOGS = os.environ.get("SWZ_NGINX_LOGS", "/var/log/nginx")   # tests only
+WINDOW = 24 * 3600
+TAIL = 64 * 1024 * 1024
+
+ERR = re.compile(r'(?:password mismatch|was not found in "[^"]*"), client: ([^,\s]+), .*?request: "[A-Z]+ ([^" ?]+)')
+ACC = re.compile(r'^(\S+) \S+ (\S+) \[([^\]]+)\] "[A-Z]+ ([^" ?]+)[^"]*" (\d{3}) ')
+
+
+def lines(name):
+    """The lines of <name>.1 then <name>, the last TAIL bytes of each."""
+    for path in (os.path.join(LOGS, name + ".1"), os.path.join(LOGS, name)):
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - TAIL))
+                if size > TAIL:
+                    f.readline()                     # a partial first line
+                for raw in f:
+                    yield raw.decode("utf-8", "replace")
+        except OSError:
+            continue
+
+
+def when(stamp):
+    try:
+        return datetime.strptime(stamp, "%d/%b/%Y:%H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
+
+
+def known(ip, now=None):
+    now = now or time.time()
+    guarded = {m.group(2) for m in map(ERR.search, lines("error.log")) if m and m.group(1) == ip}
+    if not guarded:
+        return False
+    prefix = ip + " "
+    for line in lines("access.log"):
+        if not line.startswith(prefix):
+            continue
+        m = ACC.match(line)
+        if not m or m.group(2) == "-" or m.group(5) == "401" or m.group(4) not in guarded:
+            continue
+        t = when(m.group(3))
+        if t is not None and now - WINDOW <= t <= now + 300:
+            return True
+    return False
+
+
+def main(argv):
+    if len(argv) != 2:
+        return 1
+    try:
+        ip = str(ipaddress.ip_address(argv[1]))
+    except ValueError:
+        return 1
+    return 0 if known(ip) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -117,6 +117,37 @@ check access.log swizzin-scan 7 "203.0.113.10 203.0.113.9 "
 check fb.log swizzin-filebrowser 2 "203.0.113.30 203.0.113.31 "
 check error.log nginx-http-auth 2 "203.0.113.20 203.0.113.21 "
 
+# swizzin-nginx-auth asks panel-f2b-known-ip before counting a failure
+grep -qF "['set', 'swizzin-nginx-auth', 'ignorecommand', '/usr/bin/python3 -I /etc/swizzin/scripts/panel-f2b-known-ip <ip>']" \
+    <<< "$(fail2ban-client -d 2> /dev/null)" || { echo "::error::swizzin-nginx-auth has no ignorecommand"; exit 1; }
+# a stale password (signed in at that page earlier) is let off; guessing and a made-up header aren't
+k=$(mktemp -d)
+now=$(date '+%d/%b/%Y:%H:%M:%S %z') old=$(date -d '-3 days' '+%d/%b/%Y:%H:%M:%S %z') ed=$(date '+%Y/%m/%d %H:%M:%S')
+cat > "$k/error.log" << EOF
+$ed [error] 1#1: *1 user "me": password mismatch, client: 203.0.113.50, server: _, request: "POST /rutorrent/plugins/httprpc/action.php HTTP/2.0", host: "example.com"
+$ed [error] 1#1: *2 user "me": password mismatch, client: 2001:db8::50, server: _, request: "GET /sonarr/ HTTP/2.0", host: "example.com"
+$ed [error] 1#1: *3 user "admin": password mismatch, client: 203.0.113.60, server: _, request: "GET /sonarr/ HTTP/2.0", host: "example.com"
+$ed [error] 1#1: *4 user "admin": password mismatch, client: 203.0.113.61, server: _, request: "GET /sonarr/ HTTP/2.0", host: "example.com"
+$ed [error] 1#1: *5 user "me" was not found in "/etc/htpasswd", client: 203.0.113.62, server: _, request: "GET /radarr/ HTTP/2.0", host: "example.com"
+EOF
+cat > "$k/access.log" << EOF
+203.0.113.50 - me [$now] "POST /rutorrent/plugins/httprpc/action.php HTTP/2.0" 200 120 "-" "Mozilla"
+2001:db8::50 - me [$now] "GET /sonarr/?x=1 HTTP/2.0" 200 120 "-" "Mozilla"
+203.0.113.60 - admin [$now] "GET /sonarr/ HTTP/2.0" 401 120 "-" "hydra"
+203.0.113.60 - admin [$now] "GET /fbquantum/ HTTP/2.0" 200 120 "-" "hydra"
+203.0.113.61 - admin [$old] "GET /sonarr/ HTTP/2.0" 200 120 "-" "Mozilla"
+203.0.113.62 - - [$now] "GET /radarr/ HTTP/2.0" 200 120 "-" "Mozilla"
+EOF
+known_ip() { SWZ_NGINX_LOGS=$k python3 -I scripts/panel-f2b-known-ip "$1"; }
+for ip in 203.0.113.50 2001:db8::50; do
+    known_ip "$ip" || { echo "::error::panel-f2b-known-ip: $ip signed in at that page, still counted"; exit 1; }
+done
+for ip in 203.0.113.60 203.0.113.61 203.0.113.62 203.0.113.99 'x;id' ''; do
+    if known_ip "$ip"; then echo "::error::panel-f2b-known-ip let '$ip' off"; exit 1; fi
+done
+rm -rf "$k"
+echo "ok: panel-f2b-known-ip lets off stale passwords only"
+
 # a second run changes nothing; remove takes everything away again
 before=$(md5sum "${PANEL_F2B_FILES[@]}" "$PANEL_F2B_DEFAULTS")
 panel_f2b_web_setup
