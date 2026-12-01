@@ -1,5 +1,38 @@
 # Changelog
 
+## [sheergood-27] (Dec 1 2026)
+
+### Fixed
+- **fail2ban:** a browser tab still using an old password (after `box chpasswd`) no longer gets your own
+  address banned from the whole site. Before counting a wrong password at nginx's login, the
+  `swizzin-nginx-auth` jail asks `panel-f2b-known-ip`: an address that got a real answer as a named user at
+  that same page in the last 24 hours isn't counted. That took the right password, so someone guessing
+  can't qualify, and a made-up login header sent to a page without nginx's login doesn't count.
+- **Sonarr, Radarr, Prowlarr, Lidarr updates from the panel:** an update that takes more than about two
+  minutes (slow download or restart) is waited for and recorded as done, with its Roll back copy. Before,
+  it was recorded as "unchanged", the copy was dropped, and the next check said "Updated outside the
+  panel". An update the app's own updater gives up on now shows as failed about a minute after the app
+  restarts on its old version, not after 15 minutes.
+- **Interrupted upgrades:** an app upgrade that is stopped part way (it hangs and reaches the one-hour
+  limit, or its job is stopped) puts the previous version and its data back and records "The upgrade was
+  interrupted; the previous version was put back". Before, the app was left half upgraded. The job now
+  gets 15 minutes to do that when it's stopped.
+
+### Docs
+- FORK.md says what the fork changes outside the panel: the fail2ban web jails, the bare-IP rule and
+  Allowed Hosts.
+
+### Tested
+- `test-fail2ban.sh`: the jail asks `panel-f2b-known-ip`; a stale password at a page signed in to
+  earlier is let off (IPv4 and IPv6); guessing, a sign-in older than 24 hours, a made-up header on a page
+  without nginx's login, and bad input aren't. Also checked with a running fail2ban: the stale address
+  stays unbanned, a guesser is banned.
+- `test-upgrade-lib.py`: slow *arr updates against a fake API on a fake clock (done after 200 s, failed
+  promptly after a restart on the old version, unchanged without a restart), and the updater process check.
+- `test-upgrade-run.sh`: an upgrade script that hangs and is stopped puts the old program and data back.
+- os-check prints disk space, memory and dpkg's log when an install says "Apt failed", for the
+  intermittent qBittorrent failure on Debian 13.
+
 ## [sheergood-26] (Dec 1 2026)
 
 ### Security
