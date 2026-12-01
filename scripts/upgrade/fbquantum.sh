@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # box upgrade fbquantum — newest stable FileBrowser Quantum, rolled back automatically if it fails to start.
-# Also moves older installs to the current setup (config version in config.yaml): private unix socket,
-# own login page like the original File Browser, and no way for it to log you out of the dashboard.
+# Also moves older installs to the current setup (config version in config.yaml): private unix socket
+# that only nginx can open, own login page like the original File Browser, and no way for it to log you
+# out of the dashboard.
 
 #shellcheck source=sources/functions/utils
 . /etc/swizzin/sources/functions/utils
@@ -49,13 +50,14 @@ if [[ -n $latest && $latest != "$current" ]]; then
 fi
 
 if [[ $migrate == true ]]; then
-    echo_progress_start "Updating the FileBrowser Quantum setup (own login page, dashboard stays signed in)"
+    echo_progress_start "Updating the FileBrowser Quantum setup"
     systemctl stop fbquantum
     if [[ $cfgver -lt 4 ]]; then
         # Accounts from earlier setups (single sign-on, Nov 27 2026) can't sign in with a password, so
         # Quantum starts with a fresh database. Your files are untouched; the old one is kept next to it.
         for f in "$db" "${db}-wal" "${db}-shm"; do [[ -f $f ]] && mv -f "$f" "${f/fbquantum.db/fbquantum.db.before-v4}"; done
     fi
+    fbquantum_socket_group >> "$log" 2>&1 || echo_warn "Couldn't set up the ${FBQ_SOCK_GROUP} group for FileBrowser Quantum's socket"
     fbquantum_write_config "$username" "$confdir"
     if [[ $cfgver -lt 4 ]] && ! fbquantum_set_account "$username" "$confdir" "$(_get_user_password "$username")" >> "$log" 2>&1; then
         echo_warn "Could not create the FileBrowser Quantum account"
@@ -67,7 +69,7 @@ fi
 
 systemctl restart fbquantum
 if fbquantum_healthy && nginx -t > /dev/null 2>&1; then
-    systemctl reload nginx
+    systemctl reload nginx    # also gives nginx's workers a new socket group
     rm -f "${FBQ_BIN}.bak"
     echo_success "FileBrowser Quantum is ready ($(fbquantum_installed_version))"
 else

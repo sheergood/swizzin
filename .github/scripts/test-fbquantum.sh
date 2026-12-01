@@ -28,12 +28,14 @@ curl -fsSL --retry 3 -o "$FBQ_BIN" "$url"
 [[ -n $sum ]] && echo "${sum}  ${FBQ_BIN}" | sha256sum -c --quiet -
 chmod 755 "$FBQ_BIN"
 
+echo_warn() { echo "WARN: $*" >&2; }
+fbquantum_socket_group
 fbquantum_write_config "$u" "$conf"
 fbquantum_set_account "$u" "$conf" 'ci-Pass-123' > /tmp/fbqci/account.log 2>&1 || { cat /tmp/fbqci/account.log; exit 1; }
 [[ $(fbquantum_config_version "${conf}/config.yaml") == "$FBQ_CONFIG_VERSION" ]] || { echo "config version marker missing"; exit 1; }
 echo hello > "${home}/hello.txt" && chown "$u": "${home}/hello.txt"
 
-(cd "$conf" && runuser -u "$u" -g "$u" -G www-data -- "$FBQ_BIN" -c "${conf}/config.yaml" > /tmp/fbqci/run.log 2>&1 &)
+(cd "$conf" && runuser -u "$u" -g "$u" -G "$FBQ_SOCK_GROUP" -- "$FBQ_BIN" -c "${conf}/config.yaml" > /tmp/fbqci/run.log 2>&1 &)
 trap 'pkill -u "$u" -x filebrowser || true; cat /tmp/fbqci/run.log | grep -E "ERROR|FATAL" || true' EXIT
 ok=false
 for _ in $(seq 1 40); do [[ -S $FBQ_SOCK ]] && ok=true && break; sleep 0.5; done
@@ -59,5 +61,5 @@ check "delete" "$(code -X DELETE "http://localhost/fbquantum/api/resources?sourc
 check "no session = not signed in" "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$FBQ_SOCK" "http://localhost/fbquantum/api/users?username=self")" 401
 check "proxy header grants nothing" "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$FBQ_SOCK" -H "X-Swizzin-User: ${u}" "http://localhost/fbquantum/api/users?username=self")" 401
 check "no TCP listener" "$(ss -Htlnp | grep -c filebrowser || true)" 0
-check "socket mode/group" "$(stat -c '%a %G' "$FBQ_SOCK")" "660 www-data"
+check "socket mode/group" "$(stat -c '%a %G' "$FBQ_SOCK")" "660 ${FBQ_SOCK_GROUP}"
 exit $fail

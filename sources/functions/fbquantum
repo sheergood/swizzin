@@ -85,11 +85,15 @@ fbquantum_fetch() {
 }
 
 FBQ_SOCK="/run/fbquantum/fbquantum.sock"
-# Bump when fbquantum_write_config changes; box upgrade rewrites older configs.
+# The group allowed to open the socket. Its only member is nginx's worker user: www-data can't be used
+# for this, because every swizzin user is in www-data (box adduser, the rtorrent installer).
+FBQ_SOCK_GROUP="fbquantum-sock"
+# Bump when fbquantum_write_config changes; box upgrade (and box update) rewrites older configs.
 #   1 = TCP port + separate Quantum login   2 = single sign-on (Nov 27 2026)
 #   3 = + share/API/file permissions for the account
 #   4 = own login page like the original File Browser (no single sign-on)
-FBQ_CONFIG_VERSION=4
+#   5 = socket only for nginx (own group, not www-data); client address headers only from nginx
+FBQ_CONFIG_VERSION=5
 
 fbquantum_config_version() {
     local v
@@ -97,26 +101,50 @@ fbquantum_config_version() {
     if [[ -n $v ]]; then echo "$v"; elif grep -q 'X-Swizzin-User' "$1" 2> /dev/null; then echo 2; else echo 1; fi
 }
 
+# nginx's worker user: the `user` line of nginx.conf (www-data when there is none).
+fbquantum_nginx_user() {
+    local u
+    u="$(awk '$1 == "user" { sub(/;.*/, "", $2); print $2; exit }' /etc/nginx/nginx.conf 2> /dev/null)"
+    echo "${u:-www-data}"
+}
+
+# Creates the socket's group and makes nginx's worker user its one and only member. Running nginx
+# workers only get a new group when they are started again, so reload nginx afterwards (a reload is
+# enough: every new worker reads its groups when it starts).
+fbquantum_socket_group() {
+    local ngx members m
+    ngx="$(fbquantum_nginx_user)"
+    id -u "$ngx" > /dev/null 2>&1 || { echo_error "nginx's user ${ngx} does not exist" >&2; return 1; }
+    getent group "$FBQ_SOCK_GROUP" > /dev/null || groupadd --system "$FBQ_SOCK_GROUP" || return 1
+    members="$(getent group "$FBQ_SOCK_GROUP" | cut -d: -f4)"
+    for m in ${members//,/ }; do
+        [[ $m == "$ngx" ]] || gpasswd -d "$m" "$FBQ_SOCK_GROUP" > /dev/null || return 1
+    done
+    [[ ,${members}, == *",${ngx},"* ]] || gpasswd -a "$ngx" "$FBQ_SOCK_GROUP" > /dev/null
+}
+
 # Settings for /home/<user>/.config/fbquantum/config.yaml.
 #
 # Works like the original File Browser in swizzin: its own login page, its own session, separate from
 # the dashboard. Signing in or out of one never affects the other (nginx makes sure Quantum's
 # "not signed in" answers can't make the browser forget the dashboard login; see scripts/nginx).
-# Quantum listens only on a unix socket that just nginx (group www-data), the master user and root
-# can open.
+# Quantum listens only on a unix socket that just nginx (group $FBQ_SOCK_GROUP, which only nginx's
+# user is in; see fbquantum_socket_group), the master user and root can open. It believes client
+# address headers (X-Forwarded-For: its logs and login limits) only from nginx's user; Quantum checks
+# the connecting process's user id, which can't be faked.
 fbquantum_write_config() {
-    local username="$1" confdir="$2" wwwgid
-    wwwgid="$(getent group www-data | cut -d: -f3)"
+    local username="$1" confdir="$2" ngxuid
+    ngxuid="$(id -u "$(fbquantum_nginx_user)" 2> /dev/null)"
     mkdir -p "${confdir}/cache"
     cat > "${confdir}/config.yaml" << CONFIG
 # FileBrowser Quantum — https://filebrowserquantum.com/en/docs/configuration/
 # Written by swizzin (box install / box upgrade fbquantum). Restart after editing: systemctl restart fbquantum
 # swizzin-fbquantum-config: ${FBQ_CONFIG_VERSION}
 http:
-  socket: "${FBQ_SOCK}"         # only nginx (www-data), ${username} and root can connect
+  socket: "${FBQ_SOCK}"         # only nginx (group ${FBQ_SOCK_GROUP}), ${username} and root can connect
   socketFileMode: "0660"
-  socketGroup: "www-data"
-  unixSocketTrustedGIDs: [${wwwgid:-33}]
+  socketGroup: "${FBQ_SOCK_GROUP}"
+  unixSocketTrustedUIDs: [${ngxuid:-33}]   # nginx's user: the only one whose X-Forwarded-For counts
   trustProxyHeaders: true
   baseURL: "/fbquantum/"
 server:
@@ -175,8 +203,9 @@ After=network.target
 [Service]
 User=${username}
 Group=${username}
-# lets the service give its socket to nginx's group
-SupplementaryGroups=www-data
+# lets the service give its socket to the group only nginx is in (the socket's own mode, 0660,
+# is what keeps everyone else out; the directory only needs to be passable)
+SupplementaryGroups=${FBQ_SOCK_GROUP}
 RuntimeDirectory=fbquantum
 RuntimeDirectoryMode=0711
 UMask=002
