@@ -39,7 +39,7 @@ jobs:
         run: python3 -m py_compile scripts/panel-f2b-collect scripts/panel-host-collect scripts/panel-updates-check scripts/panel-upgrade-lib scripts/panel-disk-collect scripts/panel-sensors-collect
       - name: update check (all sources faked)
         run: python3 .github/scripts/test-panel-updates.py && python3 .github/scripts/test-f2b-collect.py
-      - name: fail2ban web jails (config accepted, filters match only attacks)
+      - name: fail2ban web jails (config accepted, filters match only attacks, admin ignoreip kept, 8-day history)
         run: |
           sudo apt-get update -q > /dev/null && sudo apt-get install -y -q fail2ban > /dev/null
           shellcheck -S warning -x .github/scripts/test-fail2ban.sh
