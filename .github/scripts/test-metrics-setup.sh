@@ -68,7 +68,8 @@ PANEL_UNIT_DIR=$real_unit_dir PANEL_METRICS_DIR=$real_metrics_dir
 # ---- 2. the real service, where systemd runs
 if [[ -d /run/systemd/system ]] && [[ -n ${CI:-} || ! -e /etc/systemd/system/swizzin-metrics.service ]]; then
     db=$PANEL_METRICS_DIR/metrics.sqlite3
-    installed_script=0
+    installed_script=0 made_etc=0
+    [[ -e /etc/swizzin ]] || made_etc=1   # then it goes again after the test: later tests link the repo there
     if [[ ! -e /etc/swizzin/scripts/panel-metrics-collect ]]; then
         install -D -m 755 "$here/scripts/panel-metrics-collect" /etc/swizzin/scripts/panel-metrics-collect
         installed_script=1
@@ -91,6 +92,7 @@ if [[ -d /run/systemd/system ]] && [[ -n ${CI:-} || ! -e /etc/systemd/system/swi
     panel_metrics_remove
     check "real: removed" "! systemctl is-enabled -q swizzin-metrics.service 2> /dev/null && [[ ! -e /etc/systemd/system/swizzin-metrics.service && ! -e '$PANEL_METRICS_DIR' ]]"
     [[ $installed_script == 1 ]] && rm -f /etc/swizzin/scripts/panel-metrics-collect
+    [[ $made_etc == 1 ]] && rm -rf /etc/swizzin
 else
     echo "skip real service run (no systemd here, or a real swizzin-metrics.service is installed)"
 fi
