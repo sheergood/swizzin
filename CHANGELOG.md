@@ -1,5 +1,19 @@
 # Changelog
 
+## [sheergood-29] (Dec 2 2026)
+
+### Fixed
+- The panel's history charts said "History isn't available yet" after `box update`: `swizzin-metrics.service`
+  runs as the `swizzin` user, and `box update` makes `/etc/swizzin/scripts` readable by root only, so the service
+  couldn't open its own script and restarted every 10 seconds. It now runs a root-owned copy in
+  `/usr/local/libexec/swizzin/` that `box update` keeps current (and restarts the service when it changes); the
+  service still runs as `swizzin`, not root. Servers that already have it are fixed by the next `box update`.
+
+### Tested
+- `test-metrics-setup.sh`: the service file points at the copy, the copy is root-owned and readable, a changed
+  script is copied and the service restarted, removal takes the copy away; in CI the real service starts with
+  `/etc/swizzin/scripts` root-only, as on a server after `box update`.
+
 ## [sheergood-28] (Dec 1 2026)
 
 For the rebuilt panel (swizzin_dashboard sheergood-39 and 40). `box update` adds all of it.
