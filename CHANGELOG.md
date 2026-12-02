@@ -1,100 +1,23 @@
 # Changelog
 
-## [sheergood-30] (Dec 2 2026)
+## [sheergood-31] (Dec 2 2026)
 
-For the panel's app installs (swizzin_dashboard sheergood-46). `box update` adds all of it.
-
-### Added
-- **Install and remove apps from the panel** through a new root helper, `panel-box`. It runs the real
-  `box install` or `box remove` as its own systemd job, so a job finishes even if the panel restarts. Only one runs
-  at a time, and it waits for any app upgrade, package upgrade or `box` command already running. Output goes to a
-  log the panel shows live, and **Cancel** stops a job and finishes any package change it cut short
-  (`dpkg --configure -a`), so apt keeps working.
-- **49 apps** can be installed from the panel. These are the ones whose installers ask nothing, or whose questions
-  the panel answers for you:
-  - the torrent clients' version or source, picked in the panel;
-  - Plex's claim token, which goes to the installer on stdin, never on a command line, and isn't kept;
-  - "disable Emby/Jellyfin/Medusa/… first?", asked in the panel before the job starts.
-
-  The others still ask things only a terminal can answer, or manage the panel itself (nginx, the panel, Let's
-  Encrypt, Nextcloud, quota, DuckDNS), and the panel says to use `box` over SSH for them.
-- **Removed apps' settings are kept for 14 days.** Before a removal, the app is stopped and the places it keeps its
-  settings and data are copied as hard links on the same disk. That is instant and needs no extra space at the
-  time. Whatever the remove script deletes stays in the copy, and after installing the app again, **Restore** puts
-  it back. If a copy can't be made, nothing is removed. `swizzin-box.timer` deletes copies daily once they are
-  14 days old.
-- **No more hanging on a question.** Under a panel job, swizzin's `ask` takes its answers from the job, or stops
-  with the question instead of waiting forever, and `whiptail` is replaced by a stand-in that does the same.
-  "Skip Libtorrent?" and "Skip QT Compile?" are answered *yes* (reuse what's installed) under a panel job.
-
-### Changed
-- Restart, power-off, apt upgrades and app upgrades from the panel wait while an install or removal runs.
-
-### Tested
-- `test-panel-box.py`: catalogue and refusals; install with options; a question with no answer and `whiptail` both
-  stop the job; the claim token never stays on disk; remove keeps a copy, restore puts it back after a new
-  install, discard and prune; cancel.
-- `test-panel-box-prompts.py`: every question the offered installers and remove scripts can ask, checked by hand.
-  A new or changed one, for example from upstream, fails CI until it's reviewed.
-- os-check, on real Debian 12 and 13:
-  - remove Prowlarr (its "purge?" question answered), with a marker file kept in the copy;
-  - install it again and restore its settings: the marker is back and Prowlarr runs;
-  - cancel a Jackett install, check dpkg is left consistent, then install Jackett cleanly.
-
-## [sheergood-29] (Dec 2 2026)
-
-### Fixed
-- The panel's history charts said "History isn't available yet" after `box update`: `swizzin-metrics.service`
-  runs as the `swizzin` user, and `box update` makes `/etc/swizzin/scripts` readable by root only, so the service
-  couldn't open its own script and restarted every 10 seconds. It now runs a root-owned copy in
-  `/usr/local/libexec/swizzin/` that `box update` keeps current (and restarts the service when it changes); the
-  service still runs as `swizzin`, not root. Servers that already have it are fixed by the next `box update`.
-
-### Tested
-- `test-metrics-setup.sh`: the service file points at the copy, the copy is root-owned and readable, a changed
-  script is copied and the service restarted, removal takes the copy away; in CI the real service starts with
-  `/etc/swizzin/scripts` root-only, as on a server after `box update`.
-
-## [sheergood-28] (Dec 1 2026)
-
-For the rebuilt panel (swizzin_dashboard sheergood-39 and 40). `box update` adds all of it.
-
-### Added
-- **Metrics history** for the panel's charts (5 minutes to 30 days): `swizzin-metrics.service` reads CPU (user,
-  system, I/O wait, steal), load, memory and cache, swap, network on the default route, physical-disk throughput and
-  running/blocked processes every 5 seconds. It keeps 48 hours of readings, 30 days of minutes, 400 days of hours and
-  daily figures for good in `/var/lib/swizzin/metrics/metrics.sqlite3`. It runs as the panel's own `swizzin` user,
-  not root, at the lowest priority, and uses about 0.02% of a CPU and 16 MB of memory.
-- **fail2ban record:** the fail2ban snapshot lists every address banned right now with when its ban ends (permanent
-  bans included) and each jail's settings, and keeps an all-time ban ledger (`/var/lib/swizzin/f2b-ledger.sqlite3`)
-  that outlives fail2ban's own 8-day history. The collector talks to fail2ban's socket directly: about 10× less CPU.
-- **Memory slots:** the host collector records how many memory slots the board has, so the panel can say
-  "2 of 4 populated".
-- **Root helpers for the panel's buttons**, each the only way the panel can do that job, each checking every
-  argument itself:
-  - `panel-f2b`: unban, ban, a jail's ban time / find time / retries, and the never-ban list. fail2ban checks every
-    change and it is rolled back if refused. The jails can't be switched off.
-  - `panel-apt`: refresh the package lists, list pending updates, and run `apt-get upgrade` (never `dist-upgrade`,
-    never removes packages) as its own background job with a log and state the panel shows.
-  - `panel-power`: restart or power off one minute ahead with a message naming who asked (cancellable), clear the
-    page cache, and the CPU governor / power profile.
-- Each helper gets a sudo rule only once the installed panel uses it, so servers with an older panel keep exactly
-  the rules they have.
-
-### Fixed
-- The panel's sudo rules were refused entirely on systems with sudo-rs (the default sudo on newer Ubuntu), because
-  sudo-rs doesn't know the three logging settings at the top of the file. They're now left out there; the rules
-  themselves are the same. The warning also says why visudo refused the rules.
-
-### Changed
-- Removing the panel also removes the system update state and log. fail2ban settings made in the panel, and the
-  ban ledger, stay.
-
-### Tested
-- New: `test-metrics-collect.py` (roll-ups, retention, counter resets, clock jumps, damaged or replaced database,
-  a real run), `test-metrics-setup.sh`, `test-f2b-live.sh` (real fail2ban), `test-panel-helpers.sh` (every helper
-  against a private fail2ban server and fake apt/systemd/shutdown, refusals, rollbacks, locks),
-  `test-host-collect.py`. Extended: `test-f2b-collect.py`. Fork CI also checks every helper refuses bad input.
+### Rolled back
+- **Back to sheergood-27 plus the README beta notice (`b2f4430`), at the owner's request.** sheergood-28 to 30 are
+  undone: the metrics history, the fail2ban record, the root helpers for the rebuilt panel (`panel-f2b`, `panel-apt`,
+  `panel-power`) and installing apps from the panel (`panel-box`). The panel goes back to swizzin_dashboard
+  sheergood-37 at the same time. Every file is as it was at `b2f4430`, and the undone work stays in this repository's
+  history, so it can be brought back later.
+- **After `box update`:** the panel's sudo rule goes back to the app controls only. The **metrics history service**,
+  which sheergood-28 added, isn't removed by `box update` (the older code doesn't know it). It's harmless, but to
+  remove it run:
+  ```bash
+  systemctl disable --now swizzin-metrics.service
+  rm -f /etc/systemd/system/swizzin-metrics.service /usr/local/libexec/swizzin/panel-metrics-collect
+  rm -rf /var/lib/swizzin/metrics
+  systemctl daemon-reload
+  ```
+  A server that never ran `box update` with sheergood-28 or later has none of this.
 
 ## [sheergood-27] (Dec 1 2026)
 

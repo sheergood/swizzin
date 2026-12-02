@@ -14,9 +14,7 @@ function panel_git() {
 # Where the panel extras' unit files live (CI points it elsewhere).
 PANEL_UNIT_DIR=${PANEL_UNIT_DIR:-/etc/systemd/system}
 # The panel extras: swizzin-<name>.service (a oneshot collector) run by swizzin-<name>.timer.
-PANEL_EXTRAS=(smart disk sensors f2b host updates box)
-# Panel extras that are one long-running swizzin-<name>.service with no timer.
-PANEL_SERVICES=(metrics)
+PANEL_EXTRAS=(smart disk sensors f2b host updates)
 
 # Prints the unit file of panel extra $1 ($2 = service or timer). Setup and box update both write
 # exactly this, so a change here reaches every server that has the extra on its next box update.
@@ -188,63 +186,6 @@ Persistent=true
 WantedBy=timers.target
 EOUNIT
             ;;
-        box.service)
-            cat << 'EOUNIT'
-[Unit]
-Description=swizzin panel: delete the settings kept from removed apps once they are 14 days old
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=oneshot
-Nice=10
-IOSchedulingClass=idle
-ExecStart=/usr/bin/python3 -I /etc/swizzin/scripts/panel-box prune
-EOUNIT
-            ;;
-        box.timer)
-            cat << 'EOUNIT'
-[Unit]
-Description=Delete expired copies of removed apps' settings for the swizzin panel, daily
-
-[Timer]
-OnBootSec=15min
-OnUnitActiveSec=1d
-RandomizedDelaySec=30min
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOUNIT
-            ;;
-        metrics.service)
-            cat << EOUNIT
-[Unit]
-Description=swizzin panel metrics history (CPU, memory, network, disks every 5 seconds)
-Documentation=https://github.com/sheergood/swizzin
-
-[Service]
-Type=simple
-User=swizzin
-Group=swizzin
-Nice=10
-IOSchedulingClass=idle
-MemoryMax=64M
-UMask=0027
-StateDirectory=swizzin/metrics
-StateDirectoryMode=0750
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-NoNewPrivileges=yes
-ExecStart=/usr/bin/python3 ${PANEL_METRICS_BIN}
-Restart=on-failure
-RestartSec=10s
-TimeoutStopSec=30
-
-[Install]
-WantedBy=multi-user.target
-EOUNIT
-            ;;
         *) return 1 ;;
     esac
 }
@@ -268,7 +209,7 @@ function panel_extra_write_units() {
 # unit files: no packages, no first scans, and a timer's enabled/disabled state stays as the admin left
 # it (a running timer is restarted so a new schedule applies; a stopped one stays stopped).
 function panel_extras_refresh() {
-    local name updated=() timers=() services=()
+    local name updated=() timers=()
     for name in "${PANEL_EXTRAS[@]}"; do
         [[ -f $PANEL_UNIT_DIR/swizzin-$name.timer ]] || continue
         _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$name.service" "$(panel_extra_unit "$name" service)" && updated+=("$name")
@@ -277,24 +218,10 @@ function panel_extras_refresh() {
             [[ " ${updated[*]} " == *" $name "* ]] || updated+=("$name")
         fi
     done
-    # long-running ones: a changed unit is applied by restarting the service, only if it's running
-    local bin_changed
-    for name in "${PANEL_SERVICES[@]}"; do
-        [[ -f $PANEL_UNIT_DIR/swizzin-$name.service ]] || continue
-        bin_changed=1
-        [[ $name == metrics ]] && _panel_metrics_bin && bin_changed=0
-        if _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-$name.service" "$(panel_extra_unit "$name" service)" || ((bin_changed == 0)); then
-            updated+=("$name")
-            services+=("$name")
-        fi
-    done
     ((${#updated[@]})) || return 0
     systemctl daemon-reload
     for name in "${timers[@]}"; do
         systemctl try-restart "swizzin-$name.timer" > /dev/null 2>&1 || true
-    done
-    for name in "${services[@]}"; do
-        systemctl try-restart "swizzin-$name.service" > /dev/null 2>&1 || true
     done
     echo_info "Updated the panel's background jobs: ${updated[*]}"
 }
@@ -438,78 +365,6 @@ function panel_updates_remove() {
     rm -f /etc/systemd/system/swizzin-updates.service /etc/systemd/system/swizzin-updates.timer \
         /var/lib/swizzin/updates.json
     rm -rf /var/lib/swizzin/upgrades
-    systemctl daemon-reload
-}
-
-# Installs and removals from the panel go through panel-box (see panel_sudoers), which keeps its jobs and the
-# settings of removed apps under /var/lib/swizzin/box (root:swizzin: the panel reads it, only root writes);
-# swizzin-box.timer deletes those settings once they are 14 days old.
-function panel_box_setup() {
-    mkdir -p /var/lib/swizzin
-    if getent group swizzin > /dev/null 2>&1; then
-        install -d -o root -g swizzin -m 0750 /var/lib/swizzin/box /var/lib/swizzin/box/jobs /var/lib/swizzin/box/copies
-    else
-        install -d -o root -g root -m 0750 /var/lib/swizzin/box /var/lib/swizzin/box/jobs /var/lib/swizzin/box/copies
-    fi
-    panel_extra_write_units box || true
-    systemctl daemon-reload
-    systemctl enable -q --now swizzin-box.timer >> "${log:-/dev/null}" 2>&1
-}
-
-function panel_box_remove() {
-    systemctl disable -q --now swizzin-box.timer > /dev/null 2>&1
-    # the settings kept from removed apps went with the panel that kept them
-    [[ -f /etc/swizzin/scripts/panel-box ]] && /usr/bin/python3 -I /etc/swizzin/scripts/panel-box prune --all > /dev/null 2>&1
-    rm -f "$PANEL_UNIT_DIR/swizzin-box.service" "$PANEL_UNIT_DIR/swizzin-box.timer"
-    rm -rf /var/lib/swizzin/box
-    systemctl daemon-reload
-}
-
-# Metrics history for the panel's charts: swizzin-metrics.service runs panel-metrics-collect for good as the
-# swizzin user (it reads only /proc and /sys, so no root), a reading every 5 seconds into
-# /var/lib/swizzin/metrics/metrics.sqlite3: 48 hours of readings, 30 days of minutes, 400 days of hours and
-# every day. It runs at low CPU and disk priority in a read-only view of the system except its own folder,
-# and restarts itself when box update brings a new version of the script.
-PANEL_METRICS_DIR=${PANEL_METRICS_DIR:-/var/lib/swizzin/metrics}
-# The service runs as the swizzin user, who can't read /etc/swizzin/scripts (box update makes it root-only:
-# scripts/update/04-setpermissions.sh), so it runs a root-owned, world-readable copy that box update keeps
-# current. 0 = the copy changed.
-PANEL_METRICS_SRC=${PANEL_METRICS_SRC:-/etc/swizzin/scripts/panel-metrics-collect}
-PANEL_METRICS_BIN=${PANEL_METRICS_BIN:-/usr/local/libexec/swizzin/panel-metrics-collect}
-function _panel_metrics_bin() {
-    [[ -f $PANEL_METRICS_SRC ]] || return 1
-    if cmp -s "$PANEL_METRICS_SRC" "$PANEL_METRICS_BIN" && [[ $(stat -c '%a %U' "$PANEL_METRICS_BIN") == "755 root" ]]; then
-        return 1
-    fi
-    install -d -o root -g root -m 0755 "$(dirname "$PANEL_METRICS_BIN")"
-    install -o root -g root -m 0755 "$PANEL_METRICS_SRC" "$PANEL_METRICS_BIN"
-}
-function panel_metrics_setup() {
-    if ! id swizzin > /dev/null 2>&1; then
-        echo_warn "No swizzin user yet; the metrics history will be added on the next box update"
-        return 1
-    fi
-    mkdir -p "$(dirname "$PANEL_METRICS_DIR")"
-    install -d -o swizzin -g swizzin -m 0750 "$PANEL_METRICS_DIR"
-    local changed=1 running=1
-    _panel_metrics_bin && changed=0
-    [[ -f $PANEL_METRICS_BIN ]] || { echo_warn "The metrics collector script is missing; run box update again"; return 1; }
-    _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-metrics.service" "$(panel_extra_unit metrics service)" && changed=0
-    systemctl daemon-reload
-    systemctl is-active -q swizzin-metrics.service > /dev/null 2>&1 && running=0
-    systemctl enable -q --now swizzin-metrics.service >> "${log:-/dev/null}" 2>&1 || return 1
-    # already running with an older unit: apply the new one
-    if [[ $running == 0 && $changed == 0 ]]; then
-        systemctl restart swizzin-metrics.service >> "${log:-/dev/null}" 2>&1 || return 1
-    fi
-    return 0
-}
-
-function panel_metrics_remove() {
-    systemctl disable -q --now swizzin-metrics.service > /dev/null 2>&1
-    rm -f "$PANEL_UNIT_DIR/swizzin-metrics.service" "$PANEL_METRICS_BIN"
-    rmdir "$(dirname "$PANEL_METRICS_BIN")" 2> /dev/null || true
-    rm -rf "$PANEL_METRICS_DIR"
     systemctl daemon-reload
 }
 
@@ -845,12 +700,9 @@ function panel_use_fork_remote() {
 # (/etc/swizzin/scripts/panel-systemctl), the old "systemctl enable *" rule is replaced: it let
 # whoever controlled the panel process enable a unit file of their own, i.e. become root. Panels too
 # old for the wrapper keep the old rule so their app buttons don't break; the next update tightens it.
-# Root actions added later (panel-upgrade, panel-f2b, panel-apt, panel-power) each get a rule only once
-# the installed panel uses them, so a server whose panel doesn't keeps exactly the rules it had.
 # The file is checked with visudo before it replaces the current one, so sudo can never be broken.
 panel_sudoers() {
     local wrapper=/etc/swizzin/scripts/panel-systemctl upgrade=/etc/swizzin/scripts/panel-upgrade tmp upg="" upg_alias=""
-    local name alias helper why
     tmp=$(mktemp /etc/sudoers.d/.panel.XXXXXX) || return 1
     if [[ -f $wrapper ]] && grep -q "panel-systemctl" /opt/swizzin/core/util.py 2> /dev/null; then
         chown root:root "$wrapper"
@@ -868,30 +720,6 @@ panel_sudoers() {
             upg=", PANELUPG"
             upg_alias="Cmnd_Alias   PANELUPG = $upgrade"
         fi
-        # fail2ban changes, package upgrades, restart/power-off: each only through its own helper, which
-        # checks every argument itself, and only once the installed panel uses that helper (its name on its
-        # own: panel-f2b-collect doesn't count as panel-f2b)
-        for name in f2b:PANELF2B apt:PANELAPT power:PANELPWR box:PANELBOX; do
-            alias=${name#*:} name=panel-${name%%:*}
-            helper=/etc/swizzin/scripts/$name
-            [[ -f $helper ]] || continue
-            [[ $name != panel-apt || -f /etc/swizzin/scripts/panel-apt-run ]] || continue
-            [[ $name != panel-box || (-f /etc/swizzin/scripts/panel-box-run && -f /etc/swizzin/scripts/panel-box.d/whiptail) ]] || continue
-            grep -qE "${name}([^-A-Za-z0-9_]|\$)" /opt/swizzin/core/*.py 2> /dev/null || continue
-            chown root:root "$helper"
-            chmod 755 "$helper"
-            if [[ $name == panel-apt ]]; then
-                chown root:root /etc/swizzin/scripts/panel-apt-run
-                chmod 755 /etc/swizzin/scripts/panel-apt-run
-            fi
-            if [[ $name == panel-box ]]; then
-                chown -R root:root /etc/swizzin/scripts/panel-box-run /etc/swizzin/scripts/panel-box.d
-                chmod 755 /etc/swizzin/scripts/panel-box-run /etc/swizzin/scripts/panel-box.d /etc/swizzin/scripts/panel-box.d/whiptail
-            fi
-            upg+=", $alias"
-            [[ -z $upg_alias ]] || upg_alias+=$'\n'
-            upg_alias+="Cmnd_Alias   $alias = $helper"
-        done
         cat > "$tmp" << EOSUD
 # managed by swizzin (panel_sudoers): app control only through the checked wrapper
 Defaults:swizzin !logfile
@@ -918,14 +746,9 @@ swizzin     ALL = (ALL) NOPASSWD: CMNDS, SYSDCMNDS
 EOSUD
     fi
     chmod 440 "$tmp"
-    # sudo-rs (the default sudo on newer Ubuntu) doesn't know the logging settings above and refuses the whole
-    # file; they only keep the panel's sudo calls out of the logs, so the rules go in without them there
-    if ! why=$(visudo -cf "$tmp" 2>&1) && [[ $why == *"unknown setting"* ]]; then
-        sed -i '/^Defaults:swizzin /d' "$tmp"
-    fi
-    if ! why=$(visudo -cf "$tmp" 2>&1); then
+    if ! visudo -cqf "$tmp" > /dev/null 2>&1; then
         rm -f "$tmp"
-        echo_warn "Panel sudo rules failed validation; kept the current ones (${why//$'\n'/ })"
+        echo_warn "Panel sudo rules failed validation; kept the current ones"
         return 1
     fi
     if cmp -s "$tmp" /etc/sudoers.d/panel; then

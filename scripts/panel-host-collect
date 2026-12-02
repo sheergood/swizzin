@@ -55,19 +55,15 @@ def write_atomic(path, data, mode, gid=None):
         raise
 
 
-def memory_modules(out=None):
-    """Installed DIMMs from SMBIOS type 17, and how many slots the board has. Empty slots and placeholder values
-    are left out of the list but counted as slots. Returns (modules, slots); (None, None) without dmidecode."""
-    if out is None:
-        if not shutil.which("dmidecode"):
-            return None, None
-        out = run(["dmidecode", "-t", "17"])
+def memory_modules():
+    """Installed DIMMs from SMBIOS type 17. Empty slots and placeholder values are skipped."""
+    if not shutil.which("dmidecode"):
+        return None
+    out = run(["dmidecode", "-t", "17"])
     mods = []
-    slots = 0
     for block in out.split("\n\n"):
         if "Memory Device" not in block:
             continue
-        slots += 1
         f = {}
         for line in block.splitlines():
             if ":" in line and line.startswith("\t") and not line.startswith("\t\t"):
@@ -90,7 +86,7 @@ def memory_modules(out=None):
             "slot": clean(f.get("Locator")),
             "form": clean(f.get("Form Factor")),
         })
-    return mods, (slots or None)
+    return mods
 
 
 def plex_token():
@@ -177,8 +173,7 @@ def arr_apps():
 
 
 def main():
-    mods, slots = memory_modules()
-    info = {"updated": int(time.time()), "memory": mods, "slots": slots}
+    info = {"updated": int(time.time()), "memory": memory_modules()}
     write_atomic(OUT, json.dumps(info), 0o644)
 
     tok = plex_token()

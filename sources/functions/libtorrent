@@ -108,11 +108,6 @@ function check_shared_libtorrent_rasterbar() {
 }
 
 function whiptail_skip_libtorrent_rasterbar() {
-    # (sheergood fork) an install the panel started: no one to ask; keep the libtorrent that's already enough
-    if [[ -n ${SWIZZIN_UNATTENDED:-} ]]; then
-        echo "Skip Libtorrent? The installed libtorrent is enough: skipping its compile (answered by the panel)"
-        return 0
-    fi
     if (whiptail --title "Skip Libtorrent?" --yesno "Setup has determined that you can skip compiling/reinstalling libtorrent. Do you want to?" 12 50); then
         true
     else
