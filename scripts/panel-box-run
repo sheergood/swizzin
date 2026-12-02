@@ -133,6 +133,15 @@ def keep_copy(spec, log):
             "bytes": sum(e["bytes"] or 0 for e in entries), "restored": None}
 
 
+def boot_id():
+    """This boot's id: a job still "running" from an earlier boot was cut off by a restart (the panel says so)."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 def on_term(signum, frame):
     global cancelled
     cancelled = True
@@ -153,7 +162,7 @@ def main(jid):
     write_json(spec_path, spec, mode=0o600)
     action, app = spec["action"], spec["app"]
     st = {"id": jid, "action": action, "app": app, "by": spec.get("by") or "", "state": "running",
-          "started": int(time.time())}
+          "started": int(time.time()), "boot": boot_id()}
     sp = os.path.join(jdir, jid + ".json")
     write_json(sp, st)
     signal.signal(signal.SIGTERM, on_term)
