@@ -1,5 +1,46 @@
 # Changelog
 
+## [sheergood-30] (Dec 2 2026)
+
+For the panel's app installs (swizzin_dashboard sheergood-46). `box update` adds all of it.
+
+### Added
+- **Install and remove apps from the panel** through a new root helper, `panel-box`. It runs the real
+  `box install` or `box remove` as its own systemd job, so a job finishes even if the panel restarts. Only one runs
+  at a time, and it waits for any app upgrade, package upgrade or `box` command already running. Output goes to a
+  log the panel shows live, and **Cancel** stops a job and finishes any package change it cut short
+  (`dpkg --configure -a`), so apt keeps working.
+- **49 apps** can be installed from the panel. These are the ones whose installers ask nothing, or whose questions
+  the panel answers for you:
+  - the torrent clients' version or source, picked in the panel;
+  - Plex's claim token, which goes to the installer on stdin, never on a command line, and isn't kept;
+  - "disable Emby/Jellyfin/Medusa/… first?", asked in the panel before the job starts.
+
+  The others still ask things only a terminal can answer, or manage the panel itself (nginx, the panel, Let's
+  Encrypt, Nextcloud, quota, DuckDNS), and the panel says to use `box` over SSH for them.
+- **Removed apps' settings are kept for 14 days.** Before a removal, the app is stopped and the places it keeps its
+  settings and data are copied as hard links on the same disk. That is instant and needs no extra space at the
+  time. Whatever the remove script deletes stays in the copy, and after installing the app again, **Restore** puts
+  it back. If a copy can't be made, nothing is removed. `swizzin-box.timer` deletes copies daily once they are
+  14 days old.
+- **No more hanging on a question.** Under a panel job, swizzin's `ask` takes its answers from the job, or stops
+  with the question instead of waiting forever, and `whiptail` is replaced by a stand-in that does the same.
+  "Skip Libtorrent?" and "Skip QT Compile?" are answered *yes* (reuse what's installed) under a panel job.
+
+### Changed
+- Restart, power-off, apt upgrades and app upgrades from the panel wait while an install or removal runs.
+
+### Tested
+- `test-panel-box.py`: catalogue and refusals; install with options; a question with no answer and `whiptail` both
+  stop the job; the claim token never stays on disk; remove keeps a copy, restore puts it back after a new
+  install, discard and prune; cancel.
+- `test-panel-box-prompts.py`: every question the offered installers and remove scripts can ask, checked by hand.
+  A new or changed one, for example from upstream, fails CI until it's reviewed.
+- os-check, on real Debian 12 and 13:
+  - remove Prowlarr (its "purge?" question answered), with a marker file kept in the copy;
+  - install it again and restore its settings: the marker is back and Prowlarr runs;
+  - cancel a Jackett install, check dpkg is left consistent, then install Jackett cleanly.
+
 ## [sheergood-29] (Dec 2 2026)
 
 ### Fixed

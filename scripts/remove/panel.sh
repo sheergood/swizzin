@@ -22,5 +22,6 @@ panel_sensors_remove
 panel_host_remove
 panel_updates_remove
 panel_metrics_remove
+panel_box_remove
 panel_f2b_web_remove
 rm /install/.panel.lock

@@ -23,6 +23,31 @@ ask() {
         default=
     fi
 
+    # No one at a terminal (an install or removal the panel started): answer from SWIZZIN_ANSWERS, lines
+    # of "<pattern>=y|n" matched (shell glob) against the question; else the default; with neither, stop
+    # with the question rather than wait for an answer that can't come.
+    if [ -n "${SWIZZIN_UNATTENDED:-}" ]; then
+        local line pat ans
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            pat=${line%=*} ans=${line##*=}
+            # shellcheck disable=SC2053
+            if [[ $1 == $pat ]]; then
+                reply=$ans
+                break
+            fi
+        done <<< "${SWIZZIN_ANSWERS:-}"
+        [ -n "$reply" ] || reply=$default
+        echo "$1 [$prompt] ${reply:-?} (answered by the panel)"
+        case "$reply" in
+            Y* | y*) return 0 ;;
+            N* | n*) return 1 ;;
+        esac
+        echo "This step needs an answer only a terminal can give: $1" >&2
+        echo "Run this with box over SSH instead." >&2
+        exit 70
+    fi
+
     while true; do
 
         # Ask the question (not using "read -p" as it uses stderr not stdout)

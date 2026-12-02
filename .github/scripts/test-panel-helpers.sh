@@ -1,6 +1,6 @@
 #!/bin/bash
 # CI: the panel's root helpers scripts/panel-f2b, panel-apt (+ panel-apt-run) and panel-power, and the sudo
-# rules panel_sudoers writes for them.
+# rules panel_sudoers writes for them (panel-box too; its own tests are test-panel-box.py).
 #   panel-f2b    against a real fail2ban server with its own configuration folder and socket (never the
 #                machine's own fail2ban): ban/unban, the refusals (loopback, own address, ignoreip, jails
 #                that don't run, values out of range), set (file written, jail reloaded, value live),
@@ -469,9 +469,12 @@ unset SWZ_POWER_TEST
 # the function with its paths moved into a test folder
 S=$T/sudo
 mkdir -p "$S/scripts" "$S/core" "$S/sudoers.d"
-for f in panel-systemctl panel-upgrade panel-upgrade-run panel-updates-check panel-upgrade-lib panel-f2b panel-apt panel-apt-run panel-power; do
+for f in panel-systemctl panel-upgrade panel-upgrade-run panel-updates-check panel-upgrade-lib panel-f2b panel-apt panel-apt-run panel-power \
+    panel-box panel-box-run; do
     install -m 700 "$repo/scripts/$f" "$S/scripts/$f"
 done
+install -d -m 700 "$S/scripts/panel-box.d"
+install -m 700 "$repo/scripts/panel-box.d/whiptail" "$S/scripts/panel-box.d/whiptail"
 sed -n '/^panel_sudoers() {/,/^}/p' "$repo/sources/functions/panel" |
     sed -e "s#/etc/swizzin/scripts#$S/scripts#g; s#/opt/swizzin/core#$S/core#g; s#/etc/sudoers.d#$S/sudoers.d#g" > "$S/fn.sh"
 grep -q "$S/core" "$S/fn.sh" || fail "couldn't relocate panel_sudoers"
@@ -504,18 +507,20 @@ PANEL_F2B = "/etc/swizzin/scripts/panel-f2b"
 APT = ["sudo", "-n", "/etc/swizzin/scripts/panel-apt", "list"]
 EOF
 echo 'PWR = "/etc/swizzin/scripts/panel-power"' > "$S/core/power.py"
+echo 'BOX = "/etc/swizzin/scripts/panel-box"' > "$S/core/boxjobs.py"
 panel_sudoers
 for a in "Cmnd_Alias   PANELF2B = $S/scripts/panel-f2b" "Cmnd_Alias   PANELAPT = $S/scripts/panel-apt" \
-    "Cmnd_Alias   PANELPWR = $S/scripts/panel-power" "swizzin     ALL = (root) NOPASSWD: CMNDS, PANELCTL, PANELUPG, PANELF2B, PANELAPT, PANELPWR"; do
+    "Cmnd_Alias   PANELPWR = $S/scripts/panel-power" "Cmnd_Alias   PANELBOX = $S/scripts/panel-box" \
+    "swizzin     ALL = (root) NOPASSWD: CMNDS, PANELCTL, PANELUPG, PANELF2B, PANELAPT, PANELPWR, PANELBOX"; do
     grep -qxF "$a" "$S/sudoers.d/panel" || fail "sudo rules without '$a': $(cat "$S/sudoers.d/panel")"
 done
 visudo -cqf "$S/sudoers.d/panel" || fail "visudo refuses the rules"
-for f in panel-f2b panel-apt panel-apt-run panel-power; do
+for f in panel-f2b panel-apt panel-apt-run panel-power panel-box panel-box-run panel-box.d/whiptail; do
     [[ $(stat -c '%U %a' "$S/scripts/$f") == "root 755" ]] || fail "$f is $(stat -c '%U %a' "$S/scripts/$f")"
 done
 rm -f "$S/core/updates.py"
 panel_sudoers
-grep -qxF "swizzin     ALL = (root) NOPASSWD: CMNDS, PANELCTL, PANELF2B, PANELAPT, PANELPWR" "$S/sudoers.d/panel" ||
+grep -qxF "swizzin     ALL = (root) NOPASSWD: CMNDS, PANELCTL, PANELF2B, PANELAPT, PANELPWR, PANELBOX" "$S/sudoers.d/panel" ||
     fail "rules without panel-upgrade: $(cat "$S/sudoers.d/panel")"
 echo "ok: panel_sudoers"
 echo "all panel helper tests passed"

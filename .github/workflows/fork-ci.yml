@@ -124,6 +124,27 @@ jobs:
           shellcheck -S warning -x scripts/panel-apt scripts/panel-apt-run .github/scripts/test-panel-helpers.sh
           sudo apt-get install -y -q fail2ban > /dev/null
           sudo bash .github/scripts/test-panel-helpers.sh
+      - name: panel-box (installs and removals from the panel; kept settings; every question answered)
+        run: |
+          set -u
+          python3 -m pyflakes scripts/panel-box scripts/panel-box-run .github/scripts/test-panel-box.py .github/scripts/test-panel-box-prompts.py 2> /dev/null ||
+            { pip install -q pyflakes && python3 -m pyflakes scripts/panel-box scripts/panel-box-run .github/scripts/test-panel-box.py .github/scripts/test-panel-box-prompts.py; }
+          shellcheck -S warning scripts/panel-box.d/whiptail
+          python3 .github/scripts/test-panel-box.py
+          python3 .github/scripts/test-panel-box-prompts.py
+          # as root, against this checkout's install scripts: refuses what it must
+          B=(sudo env SWZ_BOX_SCRIPTS="$PWD/scripts" SWZ_BOX_LOCKS="$RUNNER_TEMP/locks" SWZ_BOX_STATE="$RUNNER_TEMP/box" python3 -I scripts/panel-box)
+          mkdir -p "$RUNNER_TEMP/locks"
+          expect() { local want=$1 rc=0; shift; "${B[@]}" "$@" > /dev/null 2>&1 || rc=$?; [[ $rc -eq $want ]] || { echo "::error::panel-box $* exited $rc, expected $want"; exit 1; }; }
+          for args in "" "x" "install" "install nope" "install ../x" "install sonarr --version 1" "install qbittorrent --version 9" \
+                      "install sonarr --by root;id" "remove" "remove a b" "restore ../../x" "discard x" "plan" "plan remove ../x" "prune x"; do
+            read -ra av <<< "$args"; expect 2 "${av[@]}"
+          done
+          for a in panel nginx letsencrypt xmrig nextcloud duckdns quota; do expect 7 install "$a"; done
+          expect 3 remove sonarr
+          expect 3 cancel
+          "${B[@]}" catalog | python3 -c 'import json,sys; d=json.load(sys.stdin)["apps"]; assert d["sonarr"]["install"] and not d["panel"]["install"], d["sonarr"]'
+          "${B[@]}" plan remove sonarr | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["keep_days"] == 14 and not d["can"], d'
       - name: upstream sync rules (quarantine, approval triggers, conflicts, approvals)
         run: |
           shellcheck -S warning .github/scripts/upstream-merge.sh .github/scripts/test-upstream-merge.sh
