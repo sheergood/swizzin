@@ -454,11 +454,6 @@ function skip_qt() {
 }
 
 function whiptail_skip_qt() {
-    # (sheergood fork) an install the panel started: no one to ask; keep the Qt that's already enough
-    if [[ -n ${SWIZZIN_UNATTENDED:-} ]]; then
-        echo "Skip QT Compile? The installed Qt is enough: skipping its compile (answered by the panel)"
-        return 0
-    fi
     if (whiptail --title "Skip QT Compile?" --yesno "Setup has determined that you can save some time by skipping the compilation of QT dependencies as they are already sufficient but out of date. Do you want to?" 12 50); then
         true
     else
