@@ -1,0 +1,19 @@
+#!/bin/bash
+# Stand-in for whiptail while the panel installs or removes an app (panel-box-run puts this folder first in
+# PATH): there is no one at a terminal to answer, so the job stops with the question instead of hanging or
+# going on with an empty answer.
+title="" text=""
+while (($#)); do
+    case "$1" in
+        --title) title=$2; shift ;;
+        --msgbox | --yesno | --menu | --checklist | --radiolist | --inputbox | --passwordbox) text=$2; shift ;;
+    esac
+    shift
+done
+echo "This step needs an answer only a terminal can give: ${title:+$title: }${text}" >&2
+echo "Run this with box over SSH instead." >&2
+# the caller may be a $(...) inside the installer: end the whole install (panel-box-run starts it in a
+# process group of its own), not just this command
+pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+[[ -n $pgid && $pgid != 1 ]] && kill -TERM -- "-$pgid" 2> /dev/null
+exit 255

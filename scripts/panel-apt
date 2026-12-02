@@ -143,6 +143,9 @@ print(json.dumps(out))
         if [[ $(systemctl list-units --no-legend --plain 'swizzin-upgrade-*' 2> /dev/null || true) == *swizzin-upgrade-* ]]; then
             fail 4 "an app upgrade from the panel is running; try again when it's done"
         fi
+        if systemctl is-active -q swizzin-box-job.service 2> /dev/null; then
+            fail 4 "an app install or removal from the panel is running; try again when it's done"
+        fi
         apt_locked && fail 4 "another apt or dpkg is running (automatic updates?); try again in a few minutes"
         # the state and log live in a folder only root can change (nobody can swap a file for a symlink)
         mkdir -p "$dir"

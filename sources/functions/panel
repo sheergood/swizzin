@@ -14,7 +14,7 @@ function panel_git() {
 # Where the panel extras' unit files live (CI points it elsewhere).
 PANEL_UNIT_DIR=${PANEL_UNIT_DIR:-/etc/systemd/system}
 # The panel extras: swizzin-<name>.service (a oneshot collector) run by swizzin-<name>.timer.
-PANEL_EXTRAS=(smart disk sensors f2b host updates)
+PANEL_EXTRAS=(smart disk sensors f2b host updates box)
 # Panel extras that are one long-running swizzin-<name>.service with no timer.
 PANEL_SERVICES=(metrics)
 
@@ -182,6 +182,34 @@ Description=Check for app updates for the swizzin panel every 6 hours
 OnBootSec=10min
 OnUnitActiveSec=6h
 RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOUNIT
+            ;;
+        box.service)
+            cat << 'EOUNIT'
+[Unit]
+Description=swizzin panel: delete the settings kept from removed apps once they are 14 days old
+Documentation=https://github.com/sheergood/swizzin
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 -I /etc/swizzin/scripts/panel-box prune
+EOUNIT
+            ;;
+        box.timer)
+            cat << 'EOUNIT'
+[Unit]
+Description=Delete expired copies of removed apps' settings for the swizzin panel, daily
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1d
+RandomizedDelaySec=30min
 Persistent=true
 
 [Install]
@@ -410,6 +438,30 @@ function panel_updates_remove() {
     rm -f /etc/systemd/system/swizzin-updates.service /etc/systemd/system/swizzin-updates.timer \
         /var/lib/swizzin/updates.json
     rm -rf /var/lib/swizzin/upgrades
+    systemctl daemon-reload
+}
+
+# Installs and removals from the panel go through panel-box (see panel_sudoers), which keeps its jobs and the
+# settings of removed apps under /var/lib/swizzin/box (root:swizzin: the panel reads it, only root writes);
+# swizzin-box.timer deletes those settings once they are 14 days old.
+function panel_box_setup() {
+    mkdir -p /var/lib/swizzin
+    if getent group swizzin > /dev/null 2>&1; then
+        install -d -o root -g swizzin -m 0750 /var/lib/swizzin/box /var/lib/swizzin/box/jobs /var/lib/swizzin/box/copies
+    else
+        install -d -o root -g root -m 0750 /var/lib/swizzin/box /var/lib/swizzin/box/jobs /var/lib/swizzin/box/copies
+    fi
+    panel_extra_write_units box || true
+    systemctl daemon-reload
+    systemctl enable -q --now swizzin-box.timer >> "${log:-/dev/null}" 2>&1
+}
+
+function panel_box_remove() {
+    systemctl disable -q --now swizzin-box.timer > /dev/null 2>&1
+    # the settings kept from removed apps went with the panel that kept them
+    [[ -f /etc/swizzin/scripts/panel-box ]] && /usr/bin/python3 -I /etc/swizzin/scripts/panel-box prune --all > /dev/null 2>&1
+    rm -f "$PANEL_UNIT_DIR/swizzin-box.service" "$PANEL_UNIT_DIR/swizzin-box.timer"
+    rm -rf /var/lib/swizzin/box
     systemctl daemon-reload
 }
 
@@ -819,17 +871,22 @@ panel_sudoers() {
         # fail2ban changes, package upgrades, restart/power-off: each only through its own helper, which
         # checks every argument itself, and only once the installed panel uses that helper (its name on its
         # own: panel-f2b-collect doesn't count as panel-f2b)
-        for name in f2b:PANELF2B apt:PANELAPT power:PANELPWR; do
+        for name in f2b:PANELF2B apt:PANELAPT power:PANELPWR box:PANELBOX; do
             alias=${name#*:} name=panel-${name%%:*}
             helper=/etc/swizzin/scripts/$name
             [[ -f $helper ]] || continue
             [[ $name != panel-apt || -f /etc/swizzin/scripts/panel-apt-run ]] || continue
+            [[ $name != panel-box || (-f /etc/swizzin/scripts/panel-box-run && -f /etc/swizzin/scripts/panel-box.d/whiptail) ]] || continue
             grep -qE "${name}([^-A-Za-z0-9_]|\$)" /opt/swizzin/core/*.py 2> /dev/null || continue
             chown root:root "$helper"
             chmod 755 "$helper"
             if [[ $name == panel-apt ]]; then
                 chown root:root /etc/swizzin/scripts/panel-apt-run
                 chmod 755 /etc/swizzin/scripts/panel-apt-run
+            fi
+            if [[ $name == panel-box ]]; then
+                chown -R root:root /etc/swizzin/scripts/panel-box-run /etc/swizzin/scripts/panel-box.d
+                chmod 755 /etc/swizzin/scripts/panel-box-run /etc/swizzin/scripts/panel-box.d /etc/swizzin/scripts/panel-box.d/whiptail
             fi
             upg+=", $alias"
             [[ -z $upg_alias ]] || upg_alias+=$'\n'

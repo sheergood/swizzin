@@ -1,0 +1,255 @@
+#!/usr/bin/python3 -I
+# Runs one install or removal for the panel, as root, inside its own systemd job (started by panel-box;
+# not callable through sudo):   panel-box-run <job id>
+# The job's request is <state>/jobs/<id>.spec (root only: written by panel-box, deleted at the end). Progress
+# goes to <id>.json and everything box prints to <id>.log (root:swizzin 0640), which the panel shows live.
+#
+# `box install|remove <app>` runs with no terminal: swizzin's ask() takes its answers from SWIZZIN_ANSWERS
+# (or stops with the question instead of waiting), and whiptail is replaced by a stand-in that stops the job
+# with a clear message (panel-box.d/whiptail), so nothing can hang on a question.
+#
+# Before a removal, the app is stopped and the places it keeps its settings and data are copied as hard links
+# on their own disk (<state>/kept/<id> on the disk that holds <state>, else <disk>/.swizzin-removed/<id>):
+# instant and free at the time, and whatever the remove script deletes stays in the copy until it expires.
+# If a copy can't be made, nothing is removed.
+#
+# Whether it worked is read from swizzin's own record (/install/.<app>.lock there or not), not from box's
+# exit code. Stopping the job (Cancel, or the job's time running out) sends SIGTERM: the install or removal
+# gets a minute to stop, then everything left is killed and an interrupted dpkg is finished
+# (`dpkg --configure -a`) so apt keeps working.
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+ENV = os.environ.get
+STATE = ENV("SWZ_BOX_STATE", "/var/lib/swizzin/box")
+LOCKS = ENV("SWZ_BOX_LOCKS", "/install")
+BOX = ENV("SWZ_BOX_BIN", "/usr/local/bin/box")
+SHIMS = ENV("SWZ_BOX_SHIMS", "/etc/swizzin/scripts/panel-box.d")
+TESTING = bool(ENV("SWZ_BOX_TEST"))
+child = None
+cancelled = False
+
+
+def write_json(path, obj, mode=0o640):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+    os.chmod(tmp, mode)
+    if not TESTING:
+        try:
+            import grp
+            os.chown(tmp, 0, grp.getgrnam("swizzin").gr_gid)
+        except (KeyError, OSError):
+            pass
+    os.replace(tmp, path)
+
+
+def installed(app):
+    return os.path.isfile(os.path.join(LOCKS, ".{}.lock".format(app)))
+
+
+def logline(log, text):
+    log.write(("\n" if text.startswith("==") else "") + text + "\n")
+    log.flush()
+
+
+def systemctl(*a):
+    if TESTING:
+        return ""
+    try:
+        return subprocess.run(["systemctl"] + list(a), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              universal_newlines=True, timeout=180).stdout
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def active_units(app, pats):
+    pats = [app, app + "@*"] if pats is None else pats
+    if not pats or TESTING:
+        return []
+    out = systemctl("list-units", "--no-legend", "--plain", "--state=active", *[p + ".service" for p in pats])
+    return [ln.split()[0] for ln in out.splitlines() if ln.split()]
+
+
+def copy_root(path, cid):
+    """Where the copy of `path` goes: on the same disk, so hard links work."""
+    try:
+        dev = os.lstat(path).st_dev
+    except OSError:
+        return None
+    if os.stat(STATE).st_dev == dev:
+        return os.path.join(STATE, "kept", cid)
+    mp = os.path.dirname(os.path.abspath(path))
+    while mp != "/" and os.stat(os.path.dirname(mp)).st_dev == dev:
+        mp = os.path.dirname(mp)
+    return os.path.join(mp, ".swizzin-removed", cid)
+
+
+def du(path):
+    try:
+        r = subprocess.run(["du", "-sb", "--", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=600)
+        return int(r.stdout.split()[0])
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+        return None
+
+
+def keep_copy(spec, log):
+    """Hard-link copy of every existing path the app keeps its settings in. Returns the copy's record, or
+    raises RuntimeError (nothing has been removed yet)."""
+    cid = spec["id"]
+    entries, roots = [], []
+    for p in spec.get("keep") or []:
+        if not os.path.lexists(p):
+            continue
+        root = copy_root(p, cid)
+        if not root:
+            continue
+        if root not in roots:
+            roots.append(root)
+            os.makedirs(root, exist_ok=True)
+            os.chmod(root, 0o700)
+            parent = os.path.dirname(root)
+            if parent.endswith("/.swizzin-removed"):
+                os.chmod(parent, 0o700)
+        stored = root + "/" + p.lstrip("/")
+        os.makedirs(os.path.dirname(stored), exist_ok=True)
+        size = du(p)
+        r = subprocess.run(["cp", "-a", "-l", "-T", "--", p, stored], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        if r.returncode != 0:
+            for x in roots:
+                subprocess.run(["rm", "-rf", "--", x])
+            raise RuntimeError("couldn't keep a copy of {}: {}".format(p, r.stdout.strip()[-300:]))
+        entries.append({"path": p, "stored": stored, "root": root, "bytes": size})
+        logline(log, "kept a copy of {} ({})".format(p, "{:.1f} MB".format(size / 1e6) if size else "size unknown"))
+    now = int(time.time())
+    return {"id": cid, "app": spec["app"], "by": spec.get("by") or "", "created": now,
+            "expires": now + int(spec.get("keep_days") or 14) * 86400, "paths": entries, "roots": roots,
+            "bytes": sum(e["bytes"] or 0 for e in entries), "restored": None}
+
+
+def on_term(signum, frame):
+    global cancelled
+    cancelled = True
+    if child and child.poll() is None:
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def main(jid):
+    jdir = os.path.join(STATE, "jobs")
+    spec_path = os.path.join(jdir, jid + ".spec")
+    with open(spec_path) as f:
+        spec = json.load(f)
+    stdin_data = spec.pop("stdin", "") or ""
+    # the claim token (if any) is only needed by this process: the request on disk loses it now
+    write_json(spec_path, spec, mode=0o600)
+    action, app = spec["action"], spec["app"]
+    st = {"id": jid, "action": action, "app": app, "by": spec.get("by") or "", "state": "running",
+          "started": int(time.time())}
+    sp = os.path.join(jdir, jid + ".json")
+    write_json(sp, st)
+    signal.signal(signal.SIGTERM, on_term)
+    global child
+    with open(os.path.join(jdir, jid + ".log"), "a") as log:
+        logline(log, "== {} {}{} ==".format("Installing" if action == "install" else "Removing", app,
+                                            " (by {})".format(st["by"]) if st["by"] else ""))
+        copy = None
+        if action == "remove":
+            units = active_units(app, spec.get("units"))
+            if units:
+                logline(log, "stopping " + " ".join(units))
+                systemctl("stop", *units)
+            try:
+                copy = keep_copy(spec, log)
+            except (RuntimeError, OSError) as e:
+                if units:
+                    systemctl("start", *units)
+                logline(log, "== Nothing was removed: " + str(e) + " ==")
+                st.update(state="failed", ended=int(time.time()), note="Nothing was removed: " + str(e))
+                write_json(sp, st)
+                os.unlink(spec_path)
+                return 1
+            if copy["paths"]:
+                write_json(os.path.join(STATE, "copies", jid + ".json"), copy)
+                st["copy"] = jid
+                write_json(sp, st)
+            else:
+                logline(log, "nothing to keep: {} has no settings of its own on disk".format(app))
+        env = {"PATH": SHIMS + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root",
+               "TERM": "dumb", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive",
+               "SWIZZIN_UNATTENDED": "1", "SWIZZIN_ANSWERS": "\n".join(spec.get("answers") or []),
+               "GIT_TERMINAL_PROMPT": "0"}
+        for k, v in (spec.get("env") or {}).items():
+            env[k] = v
+        if TESTING:
+            env["SWZ_BOX_LOCKS"] = LOCKS
+        log.flush()
+        child = subprocess.Popen([BOX, action, app], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+                                 env=env, cwd="/root" if not TESTING else STATE, start_new_session=True)
+        try:
+            child.stdin.write(stdin_data.encode())
+            child.stdin.close()
+        except OSError:
+            pass
+        while True:
+            try:
+                rc = child.wait(timeout=60 if cancelled else None)
+                break
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        # anything the install started in the background of its own session
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        ok = installed(app) if action == "install" else not installed(app)
+        if cancelled:
+            logline(log, "== Cancelled ==")
+            if not TESTING:
+                audit = subprocess.run(["dpkg", "--audit"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       universal_newlines=True).stdout.strip()
+                if audit:
+                    logline(log, "finishing the package changes that were cut short (dpkg --configure -a)")
+                    subprocess.run(["dpkg", "--configure", "-a"], stdout=log, stderr=subprocess.STDOUT,
+                                   env=dict(env, PATH="/usr/sbin:/usr/bin:/sbin:/bin"), timeout=900)
+            state = "cancelled"
+            note = ("{} may be partly installed: Remove cleans it up".format(app) if action == "install"
+                    else "{} may be partly removed".format(app))
+        elif ok:
+            state, note = "done", None
+            logline(log, "== {} {} ==".format(app, "installed" if action == "install" else "removed"))
+        else:
+            state = "failed"
+            note = ("box finished but {} isn't marked installed".format(app) if action == "install"
+                    else "box finished but {} is still marked installed".format(app))
+            logline(log, "== Failed: " + note + " ==")
+        st.update(state=state, rc=rc, ended=int(time.time()))
+        if note:
+            st["note"] = note
+        if copy and copy["paths"]:
+            st["copy"] = jid
+        write_json(sp, st)
+    try:
+        os.unlink(spec_path)
+    except OSError:
+        pass
+    # versions and update badges catch up with the change
+    systemctl("start", "--no-block", "swizzin-updates.service")
+    return 0 if state == "done" else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or "/" in sys.argv[1] or not sys.argv[1]:
+        sys.exit(2)
+    sys.exit(main(sys.argv[1]))

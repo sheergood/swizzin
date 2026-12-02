@@ -116,6 +116,10 @@ if [[ -f /install/.panel.lock ]]; then
         echo_progress_done
     fi
 
+    if [[ ! -f /etc/systemd/system/swizzin-box.timer ]]; then
+        (panel_box_setup) || echo_warn "Couldn't set up app installs from the panel; install apps with box over SSH"
+    fi
+
     if [[ ! -f /etc/systemd/system/swizzin-metrics.service ]]; then
         echo_progress_start "Adding metrics history for the panel"
         (panel_metrics_setup) || echo_warn "metrics history setup failed; the panel's charts will show live readings only"

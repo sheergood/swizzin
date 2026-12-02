@@ -97,6 +97,9 @@ def busy():
     rc, out = run(["systemctl", "list-units", "--no-legend", "--plain", "swizzin-apt-upgrade*", "swizzin-upgrade-*"])
     if rc == 0 and re.search(r"swizzin-(apt-upgrade|upgrade-)", out):
         return "an upgrade from the panel is running"
+    rc, out = run(["systemctl", "is-active", "swizzin-box-job.service"])
+    if rc == 0:
+        return "an app install or removal from the panel is running"
     want = set()
     for f in APT_LOCKS:
         try:

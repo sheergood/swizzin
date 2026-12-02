@@ -109,6 +109,10 @@ if pgrep -f '/usr/local/bin/box( |$)' > /dev/null 2>&1; then
     echo "panel-upgrade: a box command is running on the server; try again when it's done" >&2
     exit 4
 fi
+if systemctl is-active -q swizzin-box-job.service 2> /dev/null; then
+    echo "panel-upgrade: an app install or removal from the panel is running; try again when it's done" >&2
+    exit 4
+fi
 run=(/etc/swizzin/scripts/panel-upgrade-run)
 if [[ $action == rollback ]]; then
     if ! L can-rollback "$app"; then
