@@ -23,7 +23,8 @@ For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` a
   - when the clock was far ahead and is put right, the hour and day it closed early are worked out again from the
     readings, instead of keeping the part it had;
   - nothing is trimmed in the first 15 minutes after the service starts, so a clock that boots days ahead doesn't
-    delete recent readings before NTP puts it right;
+    delete recent readings if NTP puts it right within that time (if it takes longer, trimming goes by the wrong
+    clock and the oldest raw readings can go; the minute and hour history stays);
   - when the database is busy at the moment a write commits, the minute roll-up is built again on the next write
     instead of being left out;
   - on stop (including the restart `box update` makes when the script changes), the service keeps trying for up to
