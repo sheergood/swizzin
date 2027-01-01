@@ -96,7 +96,14 @@ if [[ -d /run/systemd/system ]] && [[ -n ${CI:-} || ! -e /etc/systemd/system/swi
     panel_metrics_setup
     check "real: setup succeeds" "[[ $? == 0 ]]"
     check "real: running" "systemctl is-active -q swizzin-metrics.service"
-    check "real: as the swizzin user" "[[ \$(ps -o user= -p \$(systemctl show -p MainPID --value swizzin-metrics.service)) == swizzin ]]"
+    # right after the start, the main PID can still be systemd's executor (root) before it switches user and execs
+    who=
+    for _ in {1..20}; do
+        who=$(ps -o user=,comm= -p "$(systemctl show -p MainPID --value swizzin-metrics.service)" 2> /dev/null)
+        [[ $who == "swizzin "* ]] && break
+        sleep .25
+    done
+    check "real: as the swizzin user (${who:-no process})" "[[ '$who' == 'swizzin '* ]]"
     sleep 22 # first write after 15 seconds of readings
     check "real: still running" "systemctl is-active -q swizzin-metrics.service"
     check "real: database 0640 swizzin:swizzin" "[[ \$(stat -c '%a %U:%G' '$db') == '640 swizzin:swizzin' ]]"
