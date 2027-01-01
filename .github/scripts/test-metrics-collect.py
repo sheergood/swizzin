@@ -302,6 +302,19 @@ class Apps(Base):
         self.assertEqual(got, {cron: (0.5, 1 * MiB), user: (0.0, 50 * MiB),
                                "system.slice/qbittorrent@alice.service": (0.0, 200 * MiB)})   # idle but holding RAM
 
+    def test_an_instance_in_its_template_slice_keeps_its_plain_name(self):
+        # systemd runs qbittorrent@bob.service in system.slice/system-qbittorrent.slice unless the unit sets Slice=
+        nested = "system.slice/system-qbittorrent.slice/qbittorrent@bob.service"
+        self.box.units[nested] = [0, 120 * MiB, 20 * MiB]
+        self.box.unit_cpu[nested] = 500000        # 0.5 s every 5 s on 2 CPUs = 5 %
+        self.box.write()
+        self.c.sample()
+        self.run_for(60)
+        self.c.flush()
+        got = {r[1]: (r[2], r[4]) for r in app_rows(self.db, "app_m1")}
+        self.assertEqual(got.get("system.slice/qbittorrent@bob.service"), (5.0, 100 * MiB))
+        self.assertNotIn(nested, got)
+
     def test_a_restart_in_the_minute_is_no_spike(self):
         qb = "system.slice/qbittorrent@alice.service"
         self.c.sample()

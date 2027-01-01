@@ -9,6 +9,7 @@ For the panel's per-app CPU and memory (swizzin_dashboard sheergood-50). `box up
   - **CPU** as a share of all CPUs, and **memory** without the file cache the kernel keeps for it, so qBittorrent or
     Plex isn't charged for cached files the kernel would free;
   - every minute for 8 days, every hour for 400 days and every day for good, each with its average and its peak;
+  - per-user copies too (`qbittorrent@alice`), which systemd runs inside `system-qbittorrent.slice`;
   - only for what was busy that minute (0.5 % CPU or 50 MiB on average), so idle services take no room. An hour or a
     day is the average over every minute the collector ran, a quiet minute counting as nothing. This adds a few MB to
     the database.

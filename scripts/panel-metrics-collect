@@ -96,7 +96,10 @@ INTS = ("procs_running", "procs_blocked")
 
 # per-app use: every service (and container scope) systemd runs, and each logged-in user's programs together
 CGROUP = "/sys/fs/cgroup"
-UNIT_GLOBS = ("system.slice/*.service", "system.slice/*.scope", "user.slice/user-*.slice")
+# system.slice/system-*.slice: where systemd runs an instance like qbittorrent@alice.service unless the unit sets
+# Slice=; it is recorded under its plain name (system.slice/qbittorrent@alice.service) either way
+UNIT_GLOBS = ("system.slice/*.service", "system.slice/system-*.slice/*.service", "system.slice/*.scope",
+              "user.slice/user-*.slice")
 APP_TIERS = (("app_m1", 60, 8 * 86400), ("app_h1", 3600, 400 * 86400), ("app_d1", 86400, None))
 APP_ROLLS = {"h1": "app_h1", "d1": "app_d1"}    # built from app_m1 when the server's bucket of that size closes
 APP_CPU = 0.5                   # a minute gets a row for a unit using at least this much CPU (% of all CPUs)...
@@ -237,7 +240,7 @@ def read_units():
                     cache = _int(line[5:])
             cur = _int(_read(CGROUP + "/" + rel + "/memory.current"))
             if usec is not None or cur is not None:
-                out[rel] = (usec, cur, cache)
+                out["system.slice/" + rel.rsplit("/", 1)[-1] if rel.count("/") == 2 else rel] = (usec, cur, cache)
     return out
 
 
