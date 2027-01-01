@@ -348,6 +348,55 @@ class Interface(Base):
         con.close()
 
 
+    def test_default_route_without_a_gateway(self):
+        head = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+        busy = {"eth0": (10 ** 9, 10 ** 9), "ppp0": (10, 10), "lo": (10 ** 12, 0)}
+        tunnel = head + "ppp0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n"
+        self.assertEqual(mc.default_iface(tunnel, "", busy), "ppp0")   # wg0/ppp0: up, no gateway
+        down = head + "ppp0\t00000000\t00000000\t0000\t0\t0\t0\t00000000\t0\t0\t0\n"
+        self.assertEqual(mc.default_iface(down, "", busy), "eth0")     # not up: the busiest one instead
+        subnet = head + "ppp0\t00000000\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+        self.assertEqual(mc.default_iface(subnet, "", busy), "eth0")   # not a default route
+
+
+class History(Base):
+    def started(self):
+        con = sqlite3.connect(self.db)
+        try:
+            return int(con.execute("SELECT v FROM meta WHERE k='started'").fetchone()[0])
+        finally:
+            con.close()
+
+    def test_a_restart_keeps_when_the_history_began(self):
+        self.c.sample()
+        self.run_for(30)
+        self.c.flush()
+        first = self.started()
+        self.assertLessEqual(first, min(t for t, in rows(self.db, "raw", "t")))
+        self.c.close()
+        self.clock.go(7200)
+        self.c = self.new()
+        self.c.sample()
+        self.run_for(15)
+        self.c.flush()
+        self.assertEqual(self.started(), first, "a restart moved the start of the history")
+
+    def test_a_start_written_by_an_older_collector_is_put_right(self):
+        self.c.sample()
+        self.run_for(30)
+        self.c.flush()
+        self.c.close()
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE meta SET v = ? WHERE k = 'started'", (str(T0 + 86400),))   # rewritten on every start
+        con.commit()
+        con.close()
+        self.c = self.new()
+        self.c.sample()
+        self.run_for(5)
+        self.c.flush()
+        self.assertEqual(self.started(), min(t for t, in rows(self.db, "raw", "t")))
+
+
 class ClockJumps(Base):
     def test_back_and_forward(self):
         self.c.sample()
@@ -413,6 +462,32 @@ class ClockJumps(Base):
         self.c.flush()
         after = dict(rows(self.db, "raw", "t, cpu_total"))
         self.assertEqual({t: after[t] for t in before}, before, "readings from before the restart replaced")
+
+
+    def test_buckets_closed_early_while_ahead_are_worked_out_again(self):
+        busy, idle = (100, 10, 50, 300, 20, 5, 5, 10), (0, 0, 0, 500, 0, 0, 0, 0)
+        self.c.sample()
+        self.run_for(120, cpu=busy)
+        self.c.flush()
+        good = self.clock.t
+        self.clock.go(5, wall=good + 86400)       # a day ahead: the hour and the day close early
+        self.box.step(cpu=busy)
+        self.c.tick()
+        self.run_for(60, cpu=busy)
+        self.c.flush()
+        self.assertTrue(rows(self.db, "h1", "t"), "the hour was closed while the clock was ahead")
+        self.clock.go(5, wall=good + 10)          # NTP puts it right
+        self.box.step(cpu=idle)
+        self.c.tick()
+        self.run_for(3600, cpu=idle)
+        self.c.flush()
+        con = sqlite3.connect(self.db)
+        hour = con.execute("SELECT cpu_total FROM h1 WHERE t = ?", (T0,)).fetchone()
+        mean = con.execute("SELECT ROUND(AVG(cpu_total), 2) FROM raw WHERE t >= ? AND t < ?",
+                           (T0, T0 + 3600)).fetchone()
+        con.close()
+        self.assertIsNotNone(hour)
+        self.assertAlmostEqual(hour[0], mean[0], places=2)
 
 
 class WrongClock(Base):

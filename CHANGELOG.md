@@ -9,7 +9,8 @@ For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` a
   load, memory and cache, swap, network on the default route, disk throughput and running/blocked processes every
   5 seconds. It keeps 48 hours of readings, 30 days of minutes, 400 days of hours and every day, in
   `/var/lib/swizzin/metrics/metrics.sqlite3`.
-  - **How it runs:** as the panel's own `swizzin` user, not root, at the lowest CPU and disk priority, in a read-only
+  - **How it runs:** as the panel's own `swizzin` user, not root, at the lowest CPU and disk priority (nice 19, idle
+    I/O), in a read-only
     view of the system apart from its own folder. It uses a root-owned copy of the script in `/usr/local/libexec/`
     that `box update` keeps current.
   - **Only this part of sheergood-28 and 29 comes back:** the collector with its two fixes (the history stays put
@@ -17,19 +18,29 @@ For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` a
     and installing apps from the panel stay rolled back.
 - **A server that kept the service from sheergood-28/29:** `box update` now looks after it again, so the removal
   commands in sheergood-31 aren't needed.
-- **Readings are never lost or overwritten quietly:**
+- **Readings aren't overwritten, and aren't lost without a word in the log:**
   - when the clock steps back a little, readings for times already stored are skipped, not written over them;
+  - when the clock was far ahead and is put right, the hour and day it closed early are worked out again from the
+    readings, instead of keeping the part it had;
   - when the database is busy at the moment a write commits, the minute roll-up is built again on the next write
     instead of being left out;
-  - on stop, the service keeps trying for up to 10 seconds to write what's in memory, and exits with an error if it
-    can't; after `box update` changes the script, it restarts with the new code only once those readings are saved;
-  - when the service can't start the first time, `box update` tries again the next time, unless the service was
-    already set up (and perhaps disabled on purpose).
+  - on stop (including the restart `box update` makes when the script changes), the service keeps trying for up to
+    10 seconds to write what's in memory, and exits with an error, saying how many readings it couldn't write, if
+    the database stays busy; after 10 minutes with no usable database it exits the same way and systemd starts
+    it again;
+  - when `systemctl` can't enable and start the service the first time, the next `box update` sets it up again,
+    unless it was already set up (and perhaps disabled on purpose). A collector that starts and then stops with an
+    error is started again by systemd every 10 seconds.
+- **The start of the history stays put:** `meta.started` is the oldest reading kept, not the last time the service
+  started, so the panel still reads the hourly tier for long ranges after a reboot. A value rewritten by the
+  sheergood-28/29 collector is put right the first time this one opens the database.
+- **Tunnels:** a default route without a gateway (WireGuard `wg0`, PPP `ppp0`) now counts as the default route.
 
 ### Tested
 - `test-metrics-collect.py`: readings, minute, hour and day roll-ups, keep times, counter resets (network and disk
-  each on their own), clock jumps and small steps back, before and after a restart, a lost or busy database, and a
-  write refused at commit.
+  each on their own), a default route without a gateway, clock jumps and small steps back, before and after a
+  restart, buckets closed early while the clock was ahead, where the history starts, a lost or busy database, and
+  a write refused at commit.
 - `test-metrics-setup.sh`: the unit box update writes, the copy, refresh and removal, a first start that fails, and
   in CI the real service.
 

@@ -26,11 +26,11 @@
 # Database (journal_mode=DELETE, not WAL, so the panel can read it with mode=ro and never needs to write):
 #   raw  every 5-second reading, kept 48 hours      m1  1-minute buckets, kept 30 days
 #   h1   1-hour buckets, kept 400 days              d1  1-day buckets (UTC), kept for good
-# Every table has the same columns; `t` is the start of the reading's 5 seconds or of the bucket (unix time,
-# UTC). Rates are bytes (or percent of all CPUs) per second over the interval. A bucket stores the mean of its
+# Every table has the same columns; `t` is when the reading was taken (the end of its 5 seconds) or the start
+# of the bucket (unix time, UTC). Rates are bytes (or percent of all CPUs) per second over the interval. A bucket stores the mean of its
 # readings, and the largest reading in the _max columns. Buckets are worked out from `raw` when they close,
 # so one left half-done by a crash or power cut is simply worked out again. `meta` holds version, iface,
-# started and ncpu.
+# ncpu and started (when the history begins: the oldest reading kept, so a restart doesn't move it).
 #
 # Readings are kept in memory and written every 15 seconds (and on stop), so the disk sees four small writes
 # a minute. It copes with:
@@ -41,10 +41,12 @@
 #   - counters going backwards (a reset, a wrap, a re-plugged disk or re-created interface): that reading is
 #     skipped; the CPU's idle and iowait counters may step back a little on tickless kernels (proc(5)), which
 #     counts as no time rather than a reset
-#   - the database being busy (the panel reading it): readings wait in memory (up to an hour) and go in with
-#     the next write; deleted or replaced: a new one is made; damaged: it's moved aside and a new one made
+#   - the database being busy (the panel reading it): readings wait in memory and go in with the next write;
+#     deleted or replaced: a new one is made; damaged: it's moved aside and a new one made. After 10 minutes
+#     without a usable database it exits, logging how many readings it had to drop, and systemd starts it again
 #   - SIGTERM / SIGINT: what's in memory is written before it exits
-#   - box update replacing this file: it notices within a minute and restarts itself with the new code
+#   - this file being replaced: box update restarts the service; if something else replaces it, it notices
+#     within a minute and, once what's in memory is written, restarts itself with the new code
 # Part of the sheergood/swizzin fork. Licensed under GNU GPL v3.
 import glob
 import os
@@ -63,6 +65,7 @@ SKEW = 3600                     # a time further ahead than this was written wit
 MIN_TIME = 1735689600           # 2025-01-01: a clock before this is wrong
 RAW_KEEP = 48 * 3600
 TIERS = (("m1", 60, 30 * 86400), ("h1", 3600, 400 * 86400), ("d1", 86400, None))
+TABLES = ("raw",) + tuple(t[0] for t in TIERS)
 MAX_GAP = max(60, 12 * STEP)    # two readings further apart than this (a stall, a suspend) give no rates
 MAX_BUF = 3600 // STEP          # readings kept in memory while the database can't be written
 GIVE_UP = 600                   # seconds without a usable database before exiting (systemd restarts it)
@@ -151,7 +154,8 @@ def default_iface(route, route6, counters):
     """The interface of the IPv4 default route, else the IPv6 one, else the busiest one that isn't lo."""
     for line in route.splitlines()[1:]:
         f = line.split()
-        if len(f) > 3 and f[1] == "00000000" and int(f[3], 16) & 2 and f[0] != "lo":
+        # RTF_UP; a default route through a tunnel (wg0, ppp0) has no gateway (RTF_GATEWAY), so don't ask for one
+        if len(f) > 7 and f[1] == "00000000" and f[7] == "00000000" and int(f[3], 16) & 1 and f[0] != "lo":
             return f[0]
     for line in route6.splitlines():
         f = line.split()
@@ -299,7 +303,7 @@ class Collector:
 
     def _create(self, con):
         cols = ", ".join("{} {}".format(c, "INTEGER" if c in INTS else "REAL") for c in COLS)
-        for name in ("raw",) + tuple(t[0] for t in TIERS):
+        for name in TABLES:
             con.execute("CREATE TABLE IF NOT EXISTS {} (t INTEGER PRIMARY KEY, {})".format(name, cols))
         con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
 
@@ -324,8 +328,8 @@ class Collector:
             con.execute("BEGIN IMMEDIATE")
             self._create(con)
             con.executemany("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
-                            [("version", VERSION), ("started", str(self.started)), ("ncpu", str(self.ncpu)),
-                             ("iface", self.iface or "")])
+                            [("version", VERSION), ("started", str(self._history_start(con))),
+                             ("ncpu", str(self.ncpu)), ("iface", self.iface or "")])
             con.execute("COMMIT")
         except BaseException:
             con.close()
@@ -339,6 +343,15 @@ class Collector:
         r = con.execute("SELECT MAX(t) FROM raw WHERE t <= ?", (int(self.clock()) + SKEW,)).fetchone()
         if r and r[0] is not None and (self.last_t is None or r[0] > self.last_t):
             self.last_t = r[0]
+
+    def _history_start(self, con):
+        """When the history begins: the oldest row in any table, else now. The panel reads it to know how far
+        back each tier really goes, so it must not move forward when the service restarts."""
+        firsts = [con.execute("SELECT MIN(t) FROM {}".format(name)).fetchone()[0] for name in TABLES]
+        r = con.execute("SELECT v FROM meta WHERE k='started'").fetchone()
+        if r and str(r[0]).isdigit():
+            firsts.append(r[0])               # an older collector rewrote it on every start: the rows win then
+        return min([int(t) for t in firsts if t is not None] + [self.started])
 
     def load_marks(self):
         horizon = int(self.clock()) + SKEW
@@ -372,9 +385,13 @@ class Collector:
         """Rows stamped over an hour ahead were written while the clock was wrong: without this the roll-ups
         would wait for that time to come round."""
         future = 0
-        for name in ("raw",) + tuple(x[0] for x in TIERS):
+        for name in TABLES:
             future += self.con.execute("DELETE FROM {} WHERE t > ?".format(name), (now + SKEW,)).rowcount
         if future:
+            # while the clock was ahead, the hour and day around the real time were closed early, with part of
+            # their readings: take away every bucket that hasn't really closed yet, so it's worked out again
+            for name, size, _ in TIERS:
+                self.con.execute("DELETE FROM {} WHERE t + ? > ?".format(name), (size, now))
             self.load_marks()
 
     def prune(self, now):
@@ -467,7 +484,8 @@ def run():
     while True:
         c.tick()
         if c.failing_too_long():
-            log("no usable database for {} s; exiting so systemd starts it again".format(GIVE_UP))
+            log("no usable database for {} s; exiting so systemd starts it again ({} reading(s) in memory "
+                "dropped)".format(GIVE_UP, len(c.buf)))
             c.close()
             return 1
         if time.monotonic() - checked >= 60:

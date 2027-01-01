@@ -36,7 +36,7 @@ u=$PANEL_UNIT_DIR/swizzin-metrics.service
 (panel_metrics_setup) > /dev/null 2>&1
 check "setup succeeds" "[[ $? == 0 ]]"
 check "unit written as panel_extra_unit has it" "cmp -s <(panel_extra_unit metrics service) '$u'"
-check "runs as swizzin, low priority, 64M" "grep -q '^User=swizzin$' '$u' && grep -q '^Nice=10$' '$u' && grep -q '^IOSchedulingClass=idle$' '$u' && grep -q '^MemoryMax=64M$' '$u'"
+check "runs as swizzin, low priority, 64M" "grep -q '^User=swizzin$' '$u' && grep -q '^Nice=19$' '$u' && grep -q '^IOSchedulingClass=idle$' '$u' && grep -q '^MemoryMax=64M$' '$u'"
 check "no timer for it" "[[ ! -e $PANEL_UNIT_DIR/swizzin-metrics.timer ]]"
 check "runs a copy the swizzin user can read (box update makes /etc/swizzin/scripts root-only)" "grep -qxF 'ExecStart=/usr/bin/python3 $PANEL_METRICS_BIN' '$u' && cmp -s '$PANEL_METRICS_SRC' '$PANEL_METRICS_BIN' && [[ \$(stat -c '%a %U' '$PANEL_METRICS_BIN') == '755 root' ]]"
 check "folder 0750 swizzin:swizzin" "[[ \$(stat -c '%a %U:%G' '$PANEL_METRICS_DIR') == '750 swizzin:swizzin' ]]"
@@ -91,7 +91,7 @@ if [[ -d /run/systemd/system ]] && [[ -n ${CI:-} || ! -e /etc/systemd/system/swi
         installed_script=1
     fi
     # as on a real server after box update (scripts/update/04-setpermissions.sh): root only
-    scripts_mode=$(stat -c %a /etc/swizzin/scripts)
+    scripts_mode=$(stat -c %a /etc/swizzin/scripts) script_mode=$(stat -c %a /etc/swizzin/scripts/panel-metrics-collect)
     chmod 700 /etc/swizzin/scripts /etc/swizzin/scripts/panel-metrics-collect
     panel_metrics_setup
     check "real: setup succeeds" "[[ $? == 0 ]]"
@@ -111,6 +111,7 @@ if [[ -d /run/systemd/system ]] && [[ -n ${CI:-} || ! -e /etc/systemd/system/swi
     panel_metrics_remove
     check "real: removed" "! systemctl is-enabled -q swizzin-metrics.service 2> /dev/null && [[ ! -e /etc/systemd/system/swizzin-metrics.service && ! -e '$PANEL_METRICS_DIR' ]]"
     chmod "$scripts_mode" /etc/swizzin/scripts
+    chmod "$script_mode" /etc/swizzin/scripts/panel-metrics-collect
     [[ $installed_script == 1 ]] && rm -f /etc/swizzin/scripts/panel-metrics-collect
     [[ $made_etc == 1 ]] && rm -rf /etc/swizzin
 else
