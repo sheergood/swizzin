@@ -22,6 +22,8 @@ For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` a
   - when the clock steps back a little, readings for times already stored are skipped, not written over them;
   - when the clock was far ahead and is put right, the hour and day it closed early are worked out again from the
     readings, instead of keeping the part it had;
+  - nothing is trimmed in the first 15 minutes after the service starts, so a clock that boots days ahead doesn't
+    delete recent readings before NTP puts it right;
   - when the database is busy at the moment a write commits, the minute roll-up is built again on the next write
     instead of being left out;
   - on stop (including the restart `box update` makes when the script changes), the service keeps trying for up to
@@ -33,7 +35,8 @@ For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` a
     error is started again by systemd every 10 seconds.
 - **The start of the history stays put:** `meta.started` is the oldest reading kept, not the last time the service
   started, so the panel still reads the hourly tier for long ranges after a reboot. A value rewritten by the
-  sheergood-28/29 collector is put right the first time this one opens the database.
+  sheergood-28/29 collector is put right the first time this one opens the database, and a start before 2025 (the
+  service started before NTP set the clock) never counts.
 - **Tunnels:** a default route without a gateway (WireGuard `wg0`, PPP `ppp0`) now counts as the default route.
 
 ### Tested

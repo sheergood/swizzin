@@ -264,7 +264,7 @@ class Retention(Base):
                 con.execute("INSERT INTO {} (t, cpu_total) VALUES (?, 1)".format(table), (now - a,))
         con.commit()
         con.close()
-        self.clock.go(60)
+        self.clock.go(mc.PRUNE_AFTER, wall=self.clock.t + 60)     # running long enough to trim
         self.box.step()
         self.c.tick()
         self.c.flush()
@@ -278,6 +278,7 @@ class Retention(Base):
     def test_trimmed_at_most_once_a_minute(self):
         self.c.sample()
         self.run_for(5)
+        self.clock.m += mc.PRUNE_AFTER
         calls = []
         orig = self.c.prune
         self.c.prune = lambda now: (calls.append(now), orig(now))
@@ -287,6 +288,27 @@ class Retention(Base):
             self.c.tick()
             self.c.flush()
         self.assertLessEqual(len(calls), 1)
+        self.assertTrue(calls, "never trimmed")
+
+    def test_a_clock_days_ahead_at_start_doesnt_trim_recent_readings(self):
+        self.c.sample()
+        self.run_for(120)
+        self.c.flush()
+        self.c.close()
+        kept = rows(self.db, "raw", "t")
+        back_at = self.clock.t
+        self.clock.go(1, wall=back_at + 3 * 86400)          # rebooted with the RTC three days ahead
+        self.c = self.new()
+        self.c.sample()
+        self.run_for(60)
+        self.c.flush()
+        self.clock.go(5, wall=back_at + 60)                 # NTP puts it right
+        self.c.sample()
+        self.run_for(mc.PRUNE_AFTER + 120)
+        self.c.flush()
+        now = rows(self.db, "raw", "t")
+        self.assertTrue(set(kept) <= set(now), "readings from before the reboot were trimmed")
+        self.assertLess(max(t for t, in now), back_at + 3 * 86400 - 3600, "readings from the clock ahead stayed")
 
 
 class Counters(Base):
@@ -380,6 +402,16 @@ class History(Base):
         self.run_for(15)
         self.c.flush()
         self.assertEqual(self.started(), first, "a restart moved the start of the history")
+
+    def test_a_start_before_ntp_isnt_the_start_of_the_history(self):
+        self.clock = Clock(31536000)                        # 1971: started before NTP set the clock
+        self.c.close()
+        self.c = self.new()
+        self.clock.go(5, wall=T0)
+        self.c.sample()
+        self.run_for(30)
+        self.c.flush()
+        self.assertEqual(self.started(), min(t for t, in rows(self.db, "raw", "t")))
 
     def test_a_start_written_by_an_older_collector_is_put_right(self):
         self.c.sample()

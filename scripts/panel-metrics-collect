@@ -69,6 +69,8 @@ TABLES = ("raw",) + tuple(t[0] for t in TIERS)
 MAX_GAP = max(60, 12 * STEP)    # two readings further apart than this (a stall, a suspend) give no rates
 MAX_BUF = 3600 // STEP          # readings kept in memory while the database can't be written
 GIVE_UP = 600                   # seconds without a usable database before exiting (systemd restarts it)
+PRUNE_AFTER = 900               # seconds running before the first trim: a clock days ahead at boot (a bad RTC)
+                                # is usually put right by then, and until it is, old-looking readings stay
 DISKS_EVERY = 60                # seconds between looks at which disks there are
 NOT_DISKS = ("loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd")
 
@@ -199,6 +201,7 @@ class Collector:
         self.path = os.path.join(self.dir, "metrics.sqlite3")
         self.clock, self.mono = clock, mono
         self.started = int(clock())
+        self.born = mono()
         self.prev = None
         self.buf = []
         self.con = None
@@ -351,7 +354,9 @@ class Collector:
         r = con.execute("SELECT v FROM meta WHERE k='started'").fetchone()
         if r and str(r[0]).isdigit():
             firsts.append(r[0])               # an older collector rewrote it on every start: the rows win then
-        return min([int(t) for t in firsts if t is not None] + [self.started])
+        firsts.append(self.started)           # before 2025 when the service started ahead of NTP: not a start
+        known = [int(t) for t in firsts if t is not None and int(t) >= MIN_TIME]
+        return min(known) if known else int(self.clock())
 
     def load_marks(self):
         horizon = int(self.clock()) + SKEW
@@ -422,7 +427,7 @@ class Collector:
                     self.drop_future(now)
                 if rows:
                     self.rollup(max(r["t"] for r in rows))
-                if self.pruned != minute:
+                if self.pruned != minute and self.mono() - self.born >= PRUNE_AFTER:
                     self.prune(now)
                 if self.iface != self.iface_saved or self.pruned != minute:
                     con.executemany("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
