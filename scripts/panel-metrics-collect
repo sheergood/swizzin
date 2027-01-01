@@ -351,7 +351,9 @@ class Collector:
             avg_cpu, avg_mem = round(cpu / n, 2), int(round(mem / n))
             if avg_cpu >= APP_CPU or avg_mem >= APP_MEM:
                 self.app_done.append((self.app_min, unit, avg_cpu, cpu_max, avg_mem, mem_max))
-        del self.app_done[:-MAX_BUF]
+        # waiting rows are kept for as long as the server's readings (an hour), however many units are busy
+        keep = self.app_min - MAX_BUF * STEP
+        self.app_done = [r for r in self.app_done if r[0] > keep]
         self.app_min, self.app_n, self.app_acc = None, 0, {}
 
     def sample(self):
@@ -499,6 +501,9 @@ class Collector:
         future = 0
         for name in TABLES + tuple(t[0] for t in APP_TIERS):
             future += self.con.execute("DELETE FROM {} WHERE t > ?".format(name), (now + SKEW,)).rowcount
+        # per-app history can't begin in the future: set while the clock was ahead, it begins now
+        self.con.execute("UPDATE meta SET v = ? WHERE k = 'apps_since' AND CAST(v AS INTEGER) > ?",
+                         (str(now), now + SKEW))
         if future:
             # while the clock was ahead, the hour and day around the real time were closed early, with part of
             # their readings: take away every bucket that hasn't really closed yet, so it's worked out again
@@ -530,7 +535,9 @@ class Collector:
                 con.executemany("INSERT OR IGNORE INTO raw (t, {}) VALUES (?{})".format(
                     ", ".join(COLS), ", ?" * len(COLS)), [[r["t"]] + [r[c] for c in COLS] for r in rows])
                 apps = [r for r in self.app_done if r[0] <= now + SKEW]
-                con.executemany("INSERT OR REPLACE INTO app_m1 (t, unit, cpu, cpu_max, mem, mem_max) "
+                # a minute already stored is kept: after a restart, the readings taken before the database was
+                # open may fall in a minute the last run already wrote (the clock stepped back a little)
+                con.executemany("INSERT OR IGNORE INTO app_m1 (t, unit, cpu, cpu_max, mem, mem_max) "
                                 "VALUES (?, ?, ?, ?, ?, ?)", apps)
                 minute = now // 60
                 if self.pruned != minute:

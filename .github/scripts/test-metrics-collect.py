@@ -362,6 +362,52 @@ class Apps(Base):
                          [(T0, "system.slice/qbittorrent@alice.service", 10.0)])
 
 
+    def test_a_restart_after_a_step_back_keeps_stored_minutes(self):
+        qb = "system.slice/qbittorrent@alice.service"
+        self.c.sample()
+        self.run_for(120)                         # minutes T0 and T0+60 stored at 10 %
+        self.c.flush()
+        self.c.close()
+        before = app_rows(self.db, "app_m1")
+        self.clock.go(5, wall=T0 + 90)            # restarted after the clock stepped back 30 s, qBittorrent idle
+        self.box.unit_cpu = {}
+        self.c = self.new()
+        self.c.sample()
+        self.run_for(40)                          # the reading before the database is open falls in minute T0+60
+        self.c.flush()
+        after = [r for r in app_rows(self.db, "app_m1") if r[0] <= T0 + 60]
+        self.assertEqual(after, before)
+        self.assertEqual({r[2] for r in after if r[1] == qb}, {10.0})
+
+    def test_a_long_busy_spell_keeps_every_units_minutes(self):
+        for i in range(150):                      # a box with many busy containers
+            self.box.units["system.slice/docker-{:04d}.scope".format(i)] = [0, 60 * MiB, 0]
+        self.box.write()
+        self.c.sample()
+        for _ in range(8 * 12):                   # eight minutes with the database out of reach
+            self.clock.go(5)
+            self.box.step()
+            self.c.sample()
+        self.c.flush()
+        self.assertEqual(len(app_rows(self.db, "app_m1")), 8 * 151)
+
+    def test_a_per_app_start_written_with_the_clock_ahead_is_put_right(self):
+        self.c.close()
+        self.clock.go(1, wall=T0 + 3 * 86400)     # first start with the RTC three days ahead
+        self.c = self.new()
+        self.c.sample()
+        self.run_for(60)
+        self.c.flush()
+        self.clock.go(5, wall=T0 + 60)            # NTP puts it right
+        self.c.sample()
+        self.run_for(120)
+        self.c.flush()
+        con = sqlite3.connect(self.db)
+        since = int(con.execute("SELECT v FROM meta WHERE k = 'apps_since'").fetchone()[0])
+        con.close()
+        self.assertLessEqual(since, self.clock.t)
+
+
 class Retention(Base):
     def test_keep_times(self):
         self.c.sample()
