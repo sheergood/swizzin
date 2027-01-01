@@ -1,5 +1,28 @@
 # Changelog
 
+## [sheergood-32] (Jan 1 2027)
+
+For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` adds it.
+
+### Added
+- **Metrics history is back, on its own.** `swizzin-metrics.service` records CPU (user, system, I/O wait, steal),
+  load, memory and cache, swap, network on the default route, disk throughput and running/blocked processes every
+  5 seconds. It keeps 48 hours of readings, 30 days of minutes, 400 days of hours and every day, in
+  `/var/lib/swizzin/metrics/metrics.sqlite3`.
+  - **How it runs:** as the panel's own `swizzin` user, not root, at the lowest CPU and disk priority, in a read-only
+    view of the system apart from its own folder. It uses a root-owned copy of the script in `/usr/local/libexec/`
+    that `box update` keeps current.
+  - **Only this part of sheergood-28 and 29 comes back:** the collector with its two fixes (the history stays put
+    while the clock is years behind, and the service runs a copy it can read). The fail2ban record, the root helpers
+    and installing apps from the panel stay rolled back.
+- **A server that kept the service from sheergood-28/29:** `box update` now looks after it again, so the removal
+  commands in sheergood-31 aren't needed.
+
+### Tested
+- `test-metrics-collect.py`: readings, minute, hour and day roll-ups, keep times, counter resets, clock jumps, a
+  lost or busy database.
+- `test-metrics-setup.sh`: the unit box update writes, the copy, refresh and removal, and in CI the real service.
+
 ## [sheergood-31] (Dec 2 2026)
 
 ### Rolled back
