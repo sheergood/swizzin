@@ -411,6 +411,30 @@ class Apps(Base):
         self.c.flush()
         self.assertEqual(len(app_rows(self.db, "app_m1")), 8 * 151)
 
+    def test_waiting_minutes_survive_the_clock_jumping_ahead_and_back(self):
+        self.c.sample()
+        self.run_for(5)
+        self.c.flush()
+        connect = sqlite3.connect
+        blocker = sqlite3.connect(self.db, isolation_level=None)
+        blocker.execute("BEGIN EXCLUSIVE")        # the database out of reach the whole time
+        try:
+            sqlite3.connect = lambda *a, **k: connect(*a, **dict(k, timeout=0.1))
+            self.c.close()
+            self.run_for(120)                     # minutes T0 and T0+60 waiting
+            good = self.clock.t
+            self.clock.go(5, wall=good + 2 * 86400)
+            self.run_for(120)                     # two minutes with the clock two days ahead
+            self.clock.go(5, wall=good + 5)       # NTP puts it right
+            self.run_for(120)
+        finally:
+            sqlite3.connect = connect
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        self.assertTrue(self.c.flush())
+        kept = {r[0] for r in app_rows(self.db, "app_m1")}
+        self.assertTrue({T0, T0 + 60} <= kept, kept)
+
     def test_a_per_app_start_written_with_the_clock_ahead_is_put_right(self):
         self.c.close()
         self.clock.go(1, wall=T0 + 3 * 86400)     # first start with the RTC three days ahead
