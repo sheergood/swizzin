@@ -257,6 +257,7 @@ class Collector:
         self.ident = None
         self.last = {}
         self.last_t = None             # newest reading kept: a small step back of the clock can't overwrite it
+        self.opened = False            # the database has been open in this run (see open())
         self.pruned = None
         self.flushed = None
         self.iface = None
@@ -443,14 +444,19 @@ class Collector:
         self.load_marks()
         # started again (or the database came back): continue after the newest stored reading
         r = con.execute("SELECT MAX(t) FROM raw WHERE t <= ?", (int(self.clock()) + SKEW,)).fetchone()
-        if r and r[0] is not None and (self.last_t is None or r[0] > self.last_t):
-            self.last_t = r[0]
-            # readings taken before the database was open, at or before that one (the clock stepped back): their
-            # per-app minutes are dropped, finished or not, so they add nothing to a minute the last run covered
-            cut = r[0] - r[0] % 60
+        stored = r[0] if r else None
+        if stored is not None and (self.last_t is None or stored > self.last_t):
+            self.last_t = stored
+        if stored is not None and not self.opened:
+            # the first time this run gets the database: readings taken before then, in a minute the last run already
+            # covered (the clock stepped back), are dropped from the per-app minutes, finished or not, even when the
+            # database was busy for so long that this run's readings have since passed the last run's newest one.
+            # Only then: later, this run's own waiting minutes are behind the newest stored reading too.
+            cut = stored - stored % 60
             self.app_done = [row for row in self.app_done if row[0] > cut]
             if self.app_min is not None and self.app_min <= cut:
                 self.app_min, self.app_n, self.app_acc = None, 0, {}
+        self.opened = True
 
     def _history_start(self, con):
         """When the history begins: the oldest row in any table, else now. The panel reads it to know how far

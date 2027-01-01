@@ -399,6 +399,35 @@ class Apps(Base):
         self.c.flush()
         self.assertTrue([r for r in app_rows(self.db, "app_m1") if r[1] == nginx and r[0] > T0 + 60])
 
+    def test_a_restart_after_a_step_back_with_the_database_busy_adds_no_row_for_a_quiet_unit(self):
+        nginx = "system.slice/nginx.service"
+        self.box.units[nginx] = [0, 40 * MiB, 0]  # quiet in the minutes already stored
+        self.box.write()
+        self.c.sample()
+        self.run_for(120)
+        self.c.flush()
+        self.c.close()
+        self.clock.go(5, wall=T0 + 90)            # restarted after the clock stepped back 30 s...
+        self.box.units[nginx][1] = 80 * MiB
+        self.box.write()
+        connect = sqlite3.connect
+        blocker = sqlite3.connect(self.db, isolation_level=None)
+        blocker.execute("BEGIN EXCLUSIVE")        # ...with the database busy until past the newest stored reading
+        try:
+            sqlite3.connect = lambda *a, **k: connect(*a, **dict(k, timeout=0.1))
+            self.c = self.new()
+            self.c.sample()
+            self.run_for(60)
+        finally:
+            sqlite3.connect = connect
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        self.assertTrue(self.c.flush())
+        self.assertEqual([r[0] for r in app_rows(self.db, "app_m1") if r[1] == nginx and r[0] <= T0 + 60], [])
+        self.run_for(120)                         # minute T0+180 closes: it counts again
+        self.c.flush()
+        self.assertTrue([r for r in app_rows(self.db, "app_m1") if r[1] == nginx and r[0] > T0 + 120])
+
     def test_a_long_busy_spell_keeps_every_units_minutes(self):
         for i in range(150):                      # a box with many busy containers
             self.box.units["system.slice/docker-{:04d}.scope".format(i)] = [0, 60 * MiB, 0]
