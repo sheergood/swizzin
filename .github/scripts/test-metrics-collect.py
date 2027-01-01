@@ -4,7 +4,10 @@
 #     default-route interface's bytes, whole physical disks only (no partitions, loop, md, dm, hidden NVMe paths)
 #   - roll-ups: 1-minute, 1-hour and 1-day means and maxes exactly right, a bucket only once it has closed,
 #     and one left half-done by a crash worked out again from `raw` by the next start
-#   - keep times: raw 48 h, m1 30 days, h1 400 days, d1 for good
+#   - keep times: raw 48 h, m1 30 days, h1 400 days, d1 for good; per-app 8 days, 400 days, for good
+#   - per-app use from a fake /sys/fs/cgroup: CPU % and memory less file cache per minute, only units at or over
+#     the cut-off (0.5 % CPU or 50 MiB), a restart within the minute no spike, hours and days counting the quiet
+#     minutes as nothing, minute rows kept while the database is busy, the tables added to an older database
 #   - counters going backwards (reset/wrap) skip that reading only; idle/iowait stepping back doesn't
 #   - the default route moving to another interface is followed; meta.iface follows it
 #   - the clock jumping back and forward: rows from the wrong clock dropped, roll-ups carry on, rates unaffected
@@ -70,9 +73,21 @@ class Box:
             os.makedirs(os.path.join(d, "device") if dev else d)
             if hidden is not None:
                 put("sys/block/{}/hidden".format(name), hidden + "\n")
+        # per-service use, as systemd keeps it under /sys/fs/cgroup: [cpu.stat usage_usec, memory.current, file cache]
+        MiB = 1024 * 1024
+        self.units = {"system.slice/qbittorrent@alice.service": [5000000, 300 * MiB, 100 * MiB],
+                      "system.slice/cron.service": [100000, 2 * MiB, 1 * MiB],
+                      "user.slice/user-1000.slice": [0, 20 * MiB, 10 * MiB]}
+        self.unit_cpu = {"system.slice/qbittorrent@alice.service": 1000000}    # usec of CPU per 5-second step
         self.write()
 
     def write(self):
+        cg = os.path.join(FAKE, "sys", "fs", "cgroup")
+        shutil.rmtree(cg, ignore_errors=True)
+        for rel, (usec, cur, cache) in self.units.items():
+            put("sys/fs/cgroup/{}/cpu.stat".format(rel), "usage_usec {}\nuser_usec 0\nsystem_usec 0\n".format(usec))
+            put("sys/fs/cgroup/{}/memory.current".format(rel), "{}\n".format(cur))
+            put("sys/fs/cgroup/{}/memory.stat".format(rel), "anon {}\nfile {}\nkernel 0\n".format(cur - cache, cache))
         put("proc/stat", "cpu  {} 0 0\ncpu0 1 1 1 1 1 1 1 1 0 0\ncpu1 1 1 1 1 1 1 1 1 0 0\nintr 12345\n"
             "procs_running {}\nprocs_blocked {}\n".format(" ".join(map(str, self.cpu)), self.running, self.blocked))
         put("proc/meminfo", "MemTotal:        1000 kB\nMemFree:          100 kB\nMemAvailable:     600 kB\n"
@@ -99,6 +114,9 @@ class Box:
         self.disks["sda"][1] += sda[1]
         self.disks["nvme0n1"][0] += nvme[0]
         self.disks["nvme0n1"][1] += nvme[1]
+        for rel, usec in self.unit_cpu.items():
+            if rel in self.units:
+                self.units[rel][0] += usec
         self.write()
 
 
@@ -251,6 +269,86 @@ class Rollups(Base):
             c2.close()
 
 
+def app_rows(path, table):
+    con = sqlite3.connect(path)
+    try:
+        return con.execute("SELECT t, unit, cpu, cpu_max, mem, mem_max FROM {} ORDER BY t, unit".format(table)).fetchall()
+    finally:
+        con.close()
+
+
+MiB = 1024 * 1024
+
+
+class Apps(Base):
+    def test_a_busy_service_gets_a_minute_row(self):
+        self.c.sample()
+        self.run_for(60)                          # readings at T0+5 .. T0+60: the minute T0 closes at T0+60
+        self.c.flush()
+        # 1 s of CPU every 5 s on 2 CPUs = 10 %; memory 300 MiB held, 100 MiB of it file cache -> 200 MiB
+        self.assertEqual(app_rows(self.db, "app_m1"),
+                         [(T0, "system.slice/qbittorrent@alice.service", 10.0, 10.0, 200 * MiB, 200 * MiB)])
+
+    def test_only_busy_units_get_rows(self):
+        cron, user = "system.slice/cron.service", "user.slice/user-1000.slice"
+        self.box.units["system.slice/nginx.service"] = [0, 60 * MiB, 20 * MiB]      # 40 MiB of its own: quiet
+        self.box.unit_cpu = {cron: 50000}          # 0.05 s every 5 s on 2 CPUs = 0.5 %, just at the cut-off
+        self.box.units[user][1:] = [60 * MiB, 10 * MiB]                           # 50 MiB, just at the cut-off
+        self.box.write()
+        self.c.sample()
+        self.run_for(60)
+        self.c.flush()
+        got = {r[1]: (r[2], r[4]) for r in app_rows(self.db, "app_m1")}
+        self.assertEqual(got, {cron: (0.5, 1 * MiB), user: (0.0, 50 * MiB),
+                               "system.slice/qbittorrent@alice.service": (0.0, 200 * MiB)})   # idle but holding RAM
+
+    def test_a_restart_in_the_minute_is_no_spike(self):
+        qb = "system.slice/qbittorrent@alice.service"
+        self.c.sample()
+        self.run_for(30)                          # readings T0+5 .. T0+30 at 10 %
+        self.box.units[qb][0] = 200000            # restarted: its counter starts again from nothing
+        self.box.write()
+        self.run_for(30)                          # T0+35 (the reading across the restart) .. T0+60
+        self.c.flush()
+        (t, unit, cpu, cpu_max, _, _), = app_rows(self.db, "app_m1")
+        # 11 readings in the minute: 10 at 10 % and the one across the restart, which counts as none
+        self.assertEqual((cpu, cpu_max), (round(100.0 / 11, 2), 10.0))
+
+    def test_hour_and_day_count_the_minutes_an_app_wasnt_busy(self):
+        qb = "system.slice/qbittorrent@alice.service"
+        B = T0 - 7200                             # two hours of readings, then midnight closes the day
+        self.clock.t = B
+        self.c.sample()
+        self.run_for(1795)                        # qBittorrent at 10 % and 200 MiB for the first 30 minutes
+        del self.box.units[qb]                    # then it's removed
+        self.box.write()
+        self.run_for(7200 - 1795 + 60)
+        self.c.flush()
+        # the hour: 30 busy minutes out of 60 -> 5 %, 100 MiB; the day holds 120 minutes of readings -> 2.5 %, 50 MiB
+        self.assertEqual(app_rows(self.db, "app_h1"), [(B, qb, 5.0, 10.0, 100 * MiB, 200 * MiB)])
+        self.assertEqual(app_rows(self.db, "app_d1"), [(T0 - 86400, qb, 2.5, 10.0, 50 * MiB, 200 * MiB)])
+
+    def test_a_busy_database_keeps_the_minute_rows(self):
+        self.c.sample()
+        self.run_for(5)
+        self.c.flush()
+        connect = sqlite3.connect
+        blocker = sqlite3.connect(self.db, isolation_level=None)
+        blocker.execute("BEGIN EXCLUSIVE")        # the panel holding the database while the minute closes
+        try:
+            sqlite3.connect = lambda *a, **k: connect(*a, **dict(k, timeout=0.1))
+            self.c.close()
+            self.run_for(60)
+            self.assertFalse(self.c.flush())
+        finally:
+            sqlite3.connect = connect
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        self.assertTrue(self.c.flush())
+        self.assertEqual([r[:3] for r in app_rows(self.db, "app_m1")],
+                         [(T0, "system.slice/qbittorrent@alice.service", 10.0)])
+
+
 class Retention(Base):
     def test_keep_times(self):
         self.c.sample()
@@ -274,6 +372,28 @@ class Retention(Base):
         con.close()
         self.assertEqual(left, {"raw": [48 * 3600 - 60], "m1": [30 * 86400 - 60], "h1": [400 * 86400 - 3600],
                                 "d1": [3000 * 86400]})
+
+    def test_app_keep_times(self):
+        self.c.sample()
+        self.run_for(5)
+        self.c.flush()
+        now = T0 + 5
+        con = sqlite3.connect(self.db)
+        for table, ages in (("app_m1", (8 * 86400 - 60, 8 * 86400 + 60)),
+                            ("app_h1", (400 * 86400 - 3600, 400 * 86400 + 3600)), ("app_d1", (3000 * 86400,))):
+            for a in ages:
+                con.execute("INSERT INTO {} (t, unit, cpu) VALUES (?, 'old.service', 1)".format(table), (now - a,))
+        con.commit()
+        con.close()
+        self.clock.go(mc.PRUNE_AFTER, wall=self.clock.t + 60)
+        self.box.step()
+        self.c.tick()
+        self.c.flush()
+        con = sqlite3.connect(self.db)
+        left = {table: [now - r[0] for r in con.execute("SELECT t FROM {} WHERE unit = 'old.service'".format(table))]
+                for table in ("app_m1", "app_h1", "app_d1")}
+        con.close()
+        self.assertEqual(left, {"app_m1": [8 * 86400 - 60], "app_h1": [400 * 86400 - 3600], "app_d1": [3000 * 86400]})
 
     def test_trimmed_at_most_once_a_minute(self):
         self.c.sample()
@@ -451,7 +571,8 @@ class ClockJumps(Base):
         self.run_for(180)
         self.c.flush()
         con = sqlite3.connect(self.db)
-        for table in ("raw", "m1", "h1", "d1"):
+        self.assertTrue(con.execute("SELECT COUNT(*) FROM app_m1").fetchone()[0])
+        for table in ("raw", "m1", "h1", "d1", "app_m1", "app_h1", "app_d1"):
             n = con.execute("SELECT COUNT(*) FROM {} WHERE t > ?".format(table), (self.clock.t + 3600,)).fetchone()[0]
             self.assertEqual(n, 0, table + " still has rows from the wrong clock")
         m1 = [r[0] for r in con.execute("SELECT t FROM m1 ORDER BY t")]
@@ -562,7 +683,13 @@ class Database(Base):
                 "swap_total", "swap_used", "net_rx", "net_tx", "net_rx_max", "net_tx_max", "disk_read",
                 "disk_write", "disk_read_max", "disk_write_max", "procs_running", "procs_blocked"})
             meta = dict(con.execute("SELECT k, v FROM meta"))
-            self.assertEqual(meta, {"version": "1", "iface": "eth0", "started": str(T0), "ncpu": "2"})
+            self.assertEqual(meta, {"version": "1", "iface": "eth0", "started": str(T0), "ncpu": "2",
+                                    "apps_since": str(T0)})
+            for table in ("app_m1", "app_h1", "app_d1"):
+                info = con.execute("PRAGMA table_info({})".format(table)).fetchall()
+                self.assertEqual([(r[1], r[2], r[5]) for r in info],
+                                 [("t", "INTEGER", 1), ("unit", "TEXT", 2), ("cpu", "REAL", 0), ("cpu_max", "REAL", 0),
+                                  ("mem", "INTEGER", 0), ("mem_max", "INTEGER", 0)], table)
             self.assertEqual(con.execute("PRAGMA journal_mode").fetchone()[0], "delete")
         finally:
             con.close()
@@ -623,6 +750,33 @@ class Database(Base):
             blocker.close()
         self.assertTrue(self.c.flush())
         self.assertEqual(len(rows(self.db, "raw")), 3)
+
+    def test_app_history_added_to_an_existing_database(self):
+        # a database from before per-app history: the new tables are added, nothing else changes, and the app
+        # history begins now, not when the server-wide history did
+        self.c.sample()
+        self.run_for(5)
+        self.c.flush()
+        self.c.close()
+        con = sqlite3.connect(self.db)
+        for table in ("app_m1", "app_h1", "app_d1"):
+            con.execute("DROP TABLE {}".format(table))
+        con.execute("DELETE FROM meta WHERE k = 'apps_since'")
+        con.commit()
+        con.close()
+        self.clock.go(3600)
+        c = self.new()
+        try:
+            c.sample()
+            self.run_for(5, c=c)
+            c.flush()
+        finally:
+            c.close()
+        con = sqlite3.connect(self.db)
+        meta = dict(con.execute("SELECT k, v FROM meta"))
+        con.close()
+        self.assertEqual((meta["started"], meta["apps_since"]), (str(T0), str(T0 + 3605)))   # the new collector started then
+        self.assertEqual(len(rows(self.db, "raw")), 2)
 
     def test_commit_refused_rolls_back_the_roll_up_marks(self):
         self.c.sample()

@@ -22,15 +22,25 @@
 #                      a device behind them (so no partitions, loop, ram, zram, nbd, device-mapper or md
 #                      arrays: an md array or LVM volume would count its member disks' bytes a second time),
 #                      not hidden (NVMe multipath paths), not optical or floppy drives
+#   /sys/fs/cgroup     what each service, container scope and logged-in user uses, as systemd keeps it (cgroup v2:
+#                      Debian 12/13, Ubuntu 22.04/24.04): CPU time from cpu.stat, memory from memory.current less
+#                      the file cache in memory.stat, so an app isn't charged for the files the kernel keeps cached
 #
 # Database (journal_mode=DELETE, not WAL, so the panel can read it with mode=ro and never needs to write):
 #   raw  every 5-second reading, kept 48 hours      m1  1-minute buckets, kept 30 days
 #   h1   1-hour buckets, kept 400 days              d1  1-day buckets (UTC), kept for good
-# Every table has the same columns; `t` is when the reading was taken (the end of its 5 seconds) or the start
-# of the bucket (unix time, UTC). Rates are bytes (or percent of all CPUs) per second over the interval. A bucket stores the mean of its
+#   app_m1 / app_h1 / app_d1   per-app use: 1-minute buckets kept 8 days, 1-hour kept 400 days, 1-day for good;
+#                      columns t, unit (e.g. system.slice/qbittorrent@alice.service, user.slice/user-1000.slice),
+#                      cpu (% of all CPUs) and mem (bytes), each with its _max. A minute gets a row only for units
+#                      using at least 0.5 % CPU or 50 MiB on average, so idle services take no room; an hour or day
+#                      is the mean over every minute the collector ran, a quiet minute counting as nothing. Sums
+#                      are kept in memory for the minute being read, so a stop or crash loses at most that minute
+# The server-wide tables have the same columns; `t` is when the reading was taken (the end of its 5 seconds) or
+# the start of the bucket (unix time, UTC). Rates are bytes (or percent of all CPUs) per second over the interval. A bucket stores the mean of its
 # readings, and the largest reading in the _max columns. Buckets are worked out from `raw` when they close,
 # so one left half-done by a crash or power cut is simply worked out again. `meta` holds version, iface,
-# ncpu and started (when the history begins: the oldest reading kept, so a restart doesn't move it).
+# ncpu, started (when the history begins: the oldest reading kept, so a restart doesn't move it) and apps_since
+# (when per-app history begins: a database from before it gets the app tables, and this, on its next start).
 #
 # Readings are kept in memory and written every 15 seconds (and on stop), so the disk sees four small writes
 # a minute. It copes with:
@@ -83,6 +93,14 @@ COLS = ("cpu_user", "cpu_system", "cpu_iowait", "cpu_steal", "cpu_other", "cpu_t
 MAXES = {"cpu_total_max": "cpu_total", "net_rx_max": "net_rx", "net_tx_max": "net_tx",
          "disk_read_max": "disk_read", "disk_write_max": "disk_write"}
 INTS = ("procs_running", "procs_blocked")
+
+# per-app use: every service (and container scope) systemd runs, and each logged-in user's programs together
+CGROUP = "/sys/fs/cgroup"
+UNIT_GLOBS = ("system.slice/*.service", "system.slice/*.scope", "user.slice/user-*.slice")
+APP_TIERS = (("app_m1", 60, 8 * 86400), ("app_h1", 3600, 400 * 86400), ("app_d1", 86400, None))
+APP_ROLLS = {"h1": "app_h1", "d1": "app_d1"}    # built from app_m1 when the server's bucket of that size closes
+APP_CPU = 0.5                   # a minute gets a row for a unit using at least this much CPU (% of all CPUs)...
+APP_MEM = 50 * 1024 * 1024      # ...or this much memory (bytes, not counting file cache) on average
 
 
 def log(msg):
@@ -195,6 +213,34 @@ def parse_diskstats(text, disks):
 
 
 # --------------------------------------------------------------------------- the collector
+def _int(text):
+    try:
+        return int(text.split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def read_units():
+    """{unit: (CPU time in microseconds, memory held in bytes, file cache in bytes)} from the cgroup files
+    systemd keeps for every service, scope and user: readable by every user. Missing values are None."""
+    out = {}
+    base = ROOT + CGROUP + "/"
+    for pattern in UNIT_GLOBS:
+        for path in glob.glob(base + pattern):
+            rel = path[len(base):]
+            usec = cache = None
+            for line in _read(CGROUP + "/" + rel + "/cpu.stat").splitlines():
+                if line.startswith("usage_usec "):
+                    usec = _int(line[11:])
+            for line in _read(CGROUP + "/" + rel + "/memory.stat").splitlines():
+                if line.startswith("file "):
+                    cache = _int(line[5:])
+            cur = _int(_read(CGROUP + "/" + rel + "/memory.current"))
+            if usec is not None or cur is not None:
+                out[rel] = (usec, cur, cache)
+    return out
+
+
 class Collector:
     def __init__(self, dbdir=None, clock=time.time, mono=time.monotonic):
         self.dir = dbdir or DIR
@@ -216,6 +262,8 @@ class Collector:
         self.disks, self.disks_at = set(), None
         self.failing_since = None
         self.errors = set()
+        self.app_min, self.app_n, self.app_acc = None, 0, {}     # the minute being summed up, per unit
+        self.app_done = []                                       # closed minutes' rows, waiting to be written
 
     # ---- reading
     def read(self):
@@ -228,7 +276,7 @@ class Collector:
         return {"mono": m, "cpu": cpu, "ncpu": ncpu, "running": running, "blocked": blocked,
                 "mem": parse_meminfo(_read("/proc/meminfo")), "load": parse_loadavg(_read("/proc/loadavg")),
                 "iface": iface, "net": net.get(iface) if iface else (0, 0),
-                "disk": parse_diskstats(_read("/proc/diskstats"), self.disks)}
+                "disk": parse_diskstats(_read("/proc/diskstats"), self.disks), "units": read_units()}
 
     @staticmethod
     def rates(prev, cur):
@@ -266,11 +314,49 @@ class Collector:
             row[mx] = row[col]
         return row
 
+    @staticmethod
+    def unit_rates(prev, cur):
+        """{unit: (CPU % of all CPUs or None, memory held less file cache)} for the time between two readings."""
+        dt, ncpu = cur["mono"] - prev["mono"], cur["ncpu"] or 1
+        out = {}
+        for unit, (usec, held, cache) in cur["units"].items():
+            p = prev["units"].get(unit)
+            cpu = None
+            if usec is not None and p and p[0] is not None and usec >= p[0]:
+                cpu = round(100.0 * (usec - p[0]) / (dt * 1e6 * ncpu), 2)
+            mem = max(0, held - (cache or 0)) if held is not None else None
+            out[unit] = (cpu, mem)
+        return out
+
+    def add_units(self, t, readings):
+        """Sum one reading into its minute; a reading in a later minute closes the one before."""
+        minute = t - t % 60
+        if self.app_min is not None and minute != self.app_min:
+            self.close_minute()
+        self.app_min = minute
+        self.app_n += 1
+        for unit, (cpu, mem) in readings.items():
+            a = self.app_acc.setdefault(unit, [0.0, 0.0, 0, 0])
+            a[0] += cpu or 0
+            a[1] = max(a[1], cpu or 0)
+            a[2] += mem or 0
+            a[3] = max(a[3], mem or 0)
+
+    def close_minute(self):
+        n = self.app_n
+        for unit, (cpu, cpu_max, mem, mem_max) in sorted(self.app_acc.items()):
+            avg_cpu, avg_mem = round(cpu / n, 2), int(round(mem / n))
+            if avg_cpu >= APP_CPU or avg_mem >= APP_MEM:
+                self.app_done.append((self.app_min, unit, avg_cpu, cpu_max, avg_mem, mem_max))
+        del self.app_done[:-MAX_BUF]
+        self.app_min, self.app_n, self.app_acc = None, 0, {}
+
     def sample(self):
         """Read the counters once and keep the row for the last interval. Returns the row (or None)."""
         t = int(round(self.clock() / STEP)) * STEP
         cur = self.read()
-        row = self.rates(self.prev, cur) if self.prev else None
+        prev = self.prev
+        row = self.rates(prev, cur) if prev else None
         self.prev = cur
         self.ncpu = cur["ncpu"] or self.ncpu
         self.iface = cur["iface"]
@@ -282,6 +368,7 @@ class Collector:
             row["t"] = t
             self.buf.append(row)
             del self.buf[:-MAX_BUF]
+            self.add_units(t, self.unit_rates(prev, cur))
         return row
 
     def tick(self):
@@ -309,6 +396,9 @@ class Collector:
         for name in TABLES:
             con.execute("CREATE TABLE IF NOT EXISTS {} (t INTEGER PRIMARY KEY, {})".format(name, cols))
         con.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+        for name, _, _ in APP_TIERS:
+            con.execute("CREATE TABLE IF NOT EXISTS {} (t INTEGER, unit TEXT, cpu REAL, cpu_max REAL, mem INTEGER, "
+                        "mem_max INTEGER, PRIMARY KEY (t, unit)) WITHOUT ROWID".format(name))
 
     def open(self):
         """Open (or make) the database. Moves a database of another version aside."""
@@ -333,6 +423,9 @@ class Collector:
             con.executemany("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
                             [("version", VERSION), ("started", str(self._history_start(con))),
                              ("ncpu", str(self.ncpu)), ("iface", self.iface or "")])
+            # when per-app history begins: set once, when its tables were first made (an older database gets them now)
+            since = self.started if self.started >= MIN_TIME else int(self.clock())
+            con.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('apps_since', ?)", (str(since),))
             con.execute("COMMIT")
         except BaseException:
             con.close()
@@ -384,25 +477,36 @@ class Collector:
             self.con.execute("INSERT OR REPLACE INTO {0} (t, {1}) SELECT (t / {2}) * {2}, {3} FROM raw "
                              "WHERE t >= ? AND t < ? GROUP BY 1".format(name, ", ".join(COLS), size, aggs),
                              (start, end))
+            app = APP_ROLLS.get(name)
+            if app:
+                # a unit's mean over the bucket counts every minute the collector ran (its m1 rows), so a minute
+                # the unit was quiet (no row of its own) counts as nothing rather than being left out
+                self.con.execute(
+                    "INSERT OR REPLACE INTO {0} (t, unit, cpu, cpu_max, mem, mem_max) "
+                    "SELECT (a.t / {1}) * {1} AS b, a.unit, ROUND(SUM(a.cpu) / n.c, 2), MAX(a.cpu_max), "
+                    "CAST(ROUND(SUM(a.mem) / n.c) AS INTEGER), MAX(a.mem_max) FROM app_m1 a "
+                    "JOIN (SELECT (t / {1}) * {1} AS b, COUNT(*) AS c FROM m1 WHERE t >= ? AND t < ? GROUP BY 1) n "
+                    "ON n.b = (a.t / {1}) * {1} WHERE a.t >= ? AND a.t < ? GROUP BY 1, 2".format(app, size),
+                    (start, end, start, end))
             self.last[name] = end - size
 
     def drop_future(self, now):
         """Rows stamped over an hour ahead were written while the clock was wrong: without this the roll-ups
         would wait for that time to come round."""
         future = 0
-        for name in TABLES:
+        for name in TABLES + tuple(t[0] for t in APP_TIERS):
             future += self.con.execute("DELETE FROM {} WHERE t > ?".format(name), (now + SKEW,)).rowcount
         if future:
             # while the clock was ahead, the hour and day around the real time were closed early, with part of
             # their readings: take away every bucket that hasn't really closed yet, so it's worked out again
-            for name, size, _ in TIERS:
+            for name, size, _ in TIERS + APP_TIERS:
                 self.con.execute("DELETE FROM {} WHERE t + ? > ?".format(name), (size, now))
             self.load_marks()
 
     def prune(self, now):
         """Rows past their table's keep time (after the roll-ups, so a bucket is never short of readings)."""
         self.con.execute("DELETE FROM raw WHERE t < ?", (now - RAW_KEEP,))
-        for name, _, keep in TIERS:
+        for name, _, keep in TIERS + APP_TIERS:
             if keep:
                 self.con.execute("DELETE FROM {} WHERE t < ?".format(name), (now - keep,))
 
@@ -422,6 +526,9 @@ class Collector:
                 rows = [r for r in self.buf if r["t"] <= now + SKEW]
                 con.executemany("INSERT OR IGNORE INTO raw (t, {}) VALUES (?{})".format(
                     ", ".join(COLS), ", ?" * len(COLS)), [[r["t"]] + [r[c] for c in COLS] for r in rows])
+                apps = [r for r in self.app_done if r[0] <= now + SKEW]
+                con.executemany("INSERT OR REPLACE INTO app_m1 (t, unit, cpu, cpu_max, mem, mem_max) "
+                                "VALUES (?, ?, ?, ?, ?, ?)", apps)
                 minute = now // 60
                 if self.pruned != minute:
                     self.drop_future(now)
@@ -441,6 +548,7 @@ class Collector:
                     pass
                 raise
             self.buf = []
+            self.app_done = []
             self.pruned = minute
             self.iface_saved = self.iface
             self.failing_since = None

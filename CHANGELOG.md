@@ -1,5 +1,22 @@
 # Changelog
 
+## [sheergood-33] (Jan 1 2027)
+
+For the panel's per-app CPU and memory (swizzin_dashboard sheergood-50). `box update` adds it.
+
+### Added
+- **Per-app history.** The metrics collector also records what each service, container and logged-in user uses:
+  - **CPU** as a share of all CPUs, and **memory** without the file cache the kernel keeps for it, so qBittorrent or
+    Plex isn't charged for cached files the kernel would free;
+  - every minute for 8 days, every hour for 400 days and every day for good, each with its average and its peak;
+  - only for what was busy that minute (0.5 % CPU or 50 MiB on average), so idle services take no room. An hour or a
+    day is the average over every minute the collector ran, a quiet minute counting as nothing. This adds a few MB to
+    the database.
+  - It reads the numbers systemd already keeps for every service (cgroup v2: Debian 12/13, Ubuntu 22.04/24.04). It
+    still runs as the `swizzin` user, without root.
+  - An existing history is kept: the new tables are added on the next start, and the panel knows from then on how far
+    back per-app history goes.
+
 ## [sheergood-32] (Jan 1 2027)
 
 For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` adds it.
