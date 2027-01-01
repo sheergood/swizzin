@@ -17,11 +17,21 @@ For the panel's telemetry chart (swizzin_dashboard sheergood-48). `box update` a
     and installing apps from the panel stay rolled back.
 - **A server that kept the service from sheergood-28/29:** `box update` now looks after it again, so the removal
   commands in sheergood-31 aren't needed.
+- **Readings are never lost or overwritten quietly:**
+  - when the clock steps back a little, readings for times already stored are skipped, not written over them;
+  - when the database is busy at the moment a write commits, the minute roll-up is built again on the next write
+    instead of being left out;
+  - on stop, the service keeps trying for up to 10 seconds to write what's in memory, and exits with an error if it
+    can't; after `box update` changes the script, it restarts with the new code only once those readings are saved;
+  - when the service can't start the first time, `box update` tries again the next time, unless the service was
+    already set up (and perhaps disabled on purpose).
 
 ### Tested
-- `test-metrics-collect.py`: readings, minute, hour and day roll-ups, keep times, counter resets, clock jumps, a
-  lost or busy database.
-- `test-metrics-setup.sh`: the unit box update writes, the copy, refresh and removal, and in CI the real service.
+- `test-metrics-collect.py`: readings, minute, hour and day roll-ups, keep times, counter resets (network and disk
+  each on their own), clock jumps and small steps back, before and after a restart, a lost or busy database, and a
+  write refused at commit.
+- `test-metrics-setup.sh`: the unit box update writes, the copy, refresh and removal, a first start that fails, and
+  in CI the real service.
 
 ## [sheergood-31] (Dec 2 2026)
 

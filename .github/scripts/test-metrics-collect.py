@@ -299,10 +299,12 @@ class Counters(Base):
             self.clock.go(5)
             if undo == "cpu":
                 self.box.cpu[0] -= 1000           # user time back: a reset
-            elif undo == "net":
-                self.box.net["eth0"][0] = 5       # interface counters reset (or a 32-bit wrap)
             else:
-                self.box.disks["sda"][1] = 0      # disk re-plugged
+                self.box.step()                   # everything else moves on, so only this counter is the reset
+                if undo == "net":
+                    self.box.net["eth0"][0] = 5   # interface counters reset (or a 32-bit wrap)
+                else:
+                    self.box.disks["sda"][1] = 0  # disk re-plugged
             self.box.write()
             self.assertIsNone(self.c.sample(), undo)
             self.clock.go(5)
@@ -376,6 +378,41 @@ class ClockJumps(Base):
         # minutes after the jump back are rolled up again
         self.assertTrue(any(t > good for t in m1), m1)
         self.assertLessEqual(max(m1), self.clock.t)
+
+
+    def test_small_step_back_keeps_the_readings_already_taken(self):
+        self.c.sample()
+        self.run_for(120, cpu=(100, 10, 50, 300, 20, 5, 5, 10))
+        self.c.flush()
+        before = dict(rows(self.db, "raw", "t, cpu_total"))
+        last = max(before)
+        self.clock.go(5, wall=last - 50)          # NTP steps the clock back 55 s
+        for _ in range(10):                       # readings up to `last` again: skipped, nothing replaced
+            self.clock.go(5)
+            self.box.step(cpu=(0, 0, 0, 500, 0, 0, 0, 0))
+            self.c.tick()
+        self.c.flush()
+        after = dict(rows(self.db, "raw", "t, cpu_total"))
+        self.assertEqual({t: after[t] for t in before}, before)
+        self.assertEqual(max(after), last)
+        self.run_for(10)                          # past the newest one: readings count again
+        self.c.flush()
+        self.assertGreater(max(dict(rows(self.db, "raw", "t, cpu_total"))), last)
+
+    def test_restart_after_step_back_keeps_stored_readings(self):
+        self.c.sample()
+        self.run_for(60)
+        self.c.flush()
+        self.c.close()
+        before = dict(rows(self.db, "raw", "t, cpu_total"))
+        last = max(before)
+        self.clock.go(5, wall=last - 30)
+        self.c = self.new()
+        self.c.sample()
+        self.run_for(30, cpu=(0, 0, 0, 500, 0, 0, 0, 0))
+        self.c.flush()
+        after = dict(rows(self.db, "raw", "t, cpu_total"))
+        self.assertEqual({t: after[t] for t in before}, before, "readings from before the restart replaced")
 
 
 class WrongClock(Base):
@@ -479,6 +516,31 @@ class Database(Base):
             blocker.close()
         self.assertTrue(self.c.flush())
         self.assertEqual(len(rows(self.db, "raw")), 3)
+
+    def test_commit_refused_rolls_back_the_roll_up_marks(self):
+        self.c.sample()
+        self.run_for(30)
+        self.c.flush()
+        mc_timeout = sqlite3.connect
+        reader = sqlite3.connect(self.db, isolation_level=None)
+        try:
+            sqlite3.connect = lambda *a, **k: mc_timeout(*a, **dict(k, timeout=0.1))
+            self.c.close()                        # make it reconnect with the short timeout
+            self.c.open()
+            for _ in range(8):                    # past the first minute, without the flushes tick() makes
+                self.clock.go(5)
+                self.box.step()
+                self.c.sample()
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM raw").fetchone()   # a shared lock: COMMIT can't get its own
+            self.assertFalse(self.c.flush())
+        finally:
+            sqlite3.connect = mc_timeout
+            reader.execute("ROLLBACK")
+            reader.close()
+        self.assertEqual(rows(self.db, "m1"), [], "nothing committed")
+        self.assertTrue(self.c.flush())
+        self.assertEqual([t for t, in rows(self.db, "m1", "t")], [T0], "the minute is rolled up on the retry")
 
     def test_other_version_moved_aside(self):
         con = sqlite3.connect(self.db)

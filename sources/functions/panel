@@ -439,13 +439,22 @@ function panel_metrics_setup() {
     fi
     mkdir -p "$(dirname "$PANEL_METRICS_DIR")"
     install -d -o swizzin -g swizzin -m 0750 "$PANEL_METRICS_DIR"
-    local changed=1 running=1
+    local changed=1 running=1 fresh=1 unit="$PANEL_UNIT_DIR/swizzin-metrics.service"
     _panel_metrics_bin && changed=0
     [[ -f $PANEL_METRICS_BIN ]] || { echo_warn "The metrics collector script is missing; run box update again"; return 1; }
-    _panel_write_if_changed "$PANEL_UNIT_DIR/swizzin-metrics.service" "$(panel_extra_unit metrics service)" && changed=0
+    [[ -f $unit ]] || fresh=0
+    _panel_write_if_changed "$unit" "$(panel_extra_unit metrics service)" && changed=0
     systemctl daemon-reload
     systemctl is-active -q swizzin-metrics.service > /dev/null 2>&1 && running=0
-    systemctl enable -q --now swizzin-metrics.service >> "${log:-/dev/null}" 2>&1 || return 1
+    if ! systemctl enable -q --now swizzin-metrics.service >> "${log:-/dev/null}" 2>&1; then
+        # a unit written just now is taken away again, so the next box update (which looks for it) tries again;
+        # one that was already there, perhaps disabled on purpose, is left as it is
+        if [[ $fresh == 0 ]]; then
+            rm -f "$unit"
+            systemctl daemon-reload
+        fi
+        return 1
+    fi
     # already running with an older unit: apply the new one
     if [[ $running == 0 && $changed == 0 ]]; then
         systemctl restart swizzin-metrics.service >> "${log:-/dev/null}" 2>&1 || return 1

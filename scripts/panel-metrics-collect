@@ -58,6 +58,7 @@ DIR = os.environ.get("SWZ_METRICS_DIR", "/var/lib/swizzin/metrics")
 STEP = max(1, int(os.environ.get("SWZ_METRICS_STEP", "5")))     # seconds between readings
 FLUSH = max(1, int(os.environ.get("SWZ_METRICS_FLUSH", "15")))  # seconds between database writes
 VERSION = "1"
+STOP_RETRY = 10                 # seconds to keep trying to write the last readings when stopping
 SKEW = 3600                     # a time further ahead than this was written with a wrong clock
 MIN_TIME = 1735689600           # 2025-01-01: a clock before this is wrong
 RAW_KEEP = 48 * 3600
@@ -199,6 +200,7 @@ class Collector:
         self.con = None
         self.ident = None
         self.last = {}
+        self.last_t = None             # newest reading kept: a small step back of the clock can't overwrite it
         self.pruned = None
         self.flushed = None
         self.iface = None
@@ -265,7 +267,11 @@ class Collector:
         self.prev = cur
         self.ncpu = cur["ncpu"] or self.ncpu
         self.iface = cur["iface"]
-        if row is not None and t >= MIN_TIME:
+        # after the clock steps back a little, skip readings until it passes the newest one again, so they never
+        # replace readings already kept; a correction of more than SKEW is a wrong clock put right (drop_future)
+        back = self.last_t is not None and t <= self.last_t and self.last_t - t <= SKEW
+        if row is not None and t >= MIN_TIME and not back:
+            self.last_t = t
             row["t"] = t
             self.buf.append(row)
             del self.buf[:-MAX_BUF]
@@ -329,6 +335,10 @@ class Collector:
         self.con, self.ident = con, (st.st_dev, st.st_ino)
         self.iface_saved = self.iface
         self.load_marks()
+        # started again (or the database came back): continue after the newest stored reading
+        r = con.execute("SELECT MAX(t) FROM raw WHERE t <= ?", (int(self.clock()) + SKEW,)).fetchone()
+        if r and r[0] is not None and (self.last_t is None or r[0] > self.last_t):
+            self.last_t = r[0]
 
     def load_marks(self):
         horizon = int(self.clock()) + SKEW
@@ -384,10 +394,11 @@ class Collector:
             if self.con is None or not self._still_there():
                 self.open()
             con = self.con
+            marks = dict(self.last)        # a failed COMMIT rolls the buckets back, so the marks go back too
             con.execute("BEGIN IMMEDIATE")
             try:
                 rows = [r for r in self.buf if r["t"] <= now + SKEW]
-                con.executemany("INSERT OR REPLACE INTO raw (t, {}) VALUES (?{})".format(
+                con.executemany("INSERT OR IGNORE INTO raw (t, {}) VALUES (?{})".format(
                     ", ".join(COLS), ", ?" * len(COLS)), [[r["t"]] + [r[c] for c in COLS] for r in rows])
                 minute = now // 60
                 if self.pruned != minute:
@@ -401,6 +412,7 @@ class Collector:
                                     [("iface", self.iface or ""), ("ncpu", str(self.ncpu))])
                 con.execute("COMMIT")
             except BaseException:
+                self.last = marks
                 try:
                     con.execute("ROLLBACK")
                 except sqlite3.Error:
@@ -461,17 +473,24 @@ def run():
         if time.monotonic() - checked >= 60:
             checked = time.monotonic()
             now_code = _code_id()
-            if now_code is not None and now_code != code:
-                # box update brought new code: write what's in memory and start again with it
-                c.flush()
+            if now_code is not None and now_code != code and (c.flush() or not c.buf):
+                # box update brought new code: once what's in memory is written, start again with it
+                # (if the database is busy, the readings stay in memory and this is tried again in a minute)
                 c.close()
                 log("this script changed; restarting with the new code")
                 os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
         wait = STEP - (time.time() % STEP)
         if signal.sigtimedwait(list(stop), min(max(wait, 0.05), STEP)) is not None:
             break
-    c.flush()
+    # write what's in memory before stopping; the database can be busy for a moment while the panel reads it
+    saved, deadline = c.flush(), time.monotonic() + STOP_RETRY
+    while not saved and c.buf and time.monotonic() < deadline:
+        time.sleep(0.5)
+        saved = c.flush()
     c.close()
+    if not saved and c.buf:
+        log("stopped; {} reading(s) couldn't be written".format(len(c.buf)))
+        return 1
     log("stopped")
     return 0
 

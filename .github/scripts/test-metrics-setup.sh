@@ -25,10 +25,11 @@ PANEL_METRICS_DIR=$scratch/metrics
 PANEL_METRICS_SRC=$here/scripts/panel-metrics-collect
 PANEL_METRICS_BIN=$scratch/libexec/swizzin/panel-metrics-collect
 calls=$(mktemp)
-active=1
+active=1 enable_rc=0
 systemctl() {
     echo "systemctl $*" >> "$calls"
     [[ $1 == is-active ]] && return $active
+    [[ $1 == enable ]] && return $enable_rc
     return 0
 }
 u=$PANEL_UNIT_DIR/swizzin-metrics.service
@@ -64,6 +65,14 @@ check "refresh replaces an older copy of the script and restarts it" "cmp -s '$P
 rm -f "$u"
 panel_extras_refresh > /dev/null 2>&1
 check "refresh doesn't install it" "[[ ! -e '$u' && ! -s '$calls' ]]"
+enable_rc=1
+(panel_metrics_setup) > /dev/null 2>&1
+check "a start that fails takes the new unit away again, so the next box update retries" "[[ $? != 0 && ! -e '$u' ]]"
+panel_extra_unit metrics service > "$u"
+(panel_metrics_setup) > /dev/null 2>&1
+check "a start that fails leaves a unit that was already there (maybe disabled on purpose)" "[[ $? != 0 && -e '$u' ]]"
+rm -f "$u"
+enable_rc=0
 (panel_metrics_setup) > /dev/null 2>&1
 touch "$PANEL_METRICS_DIR/metrics.sqlite3"
 panel_metrics_remove > /dev/null 2>&1
