@@ -444,6 +444,12 @@ class Collector:
         r = con.execute("SELECT MAX(t) FROM raw WHERE t <= ?", (int(self.clock()) + SKEW,)).fetchone()
         if r and r[0] is not None and (self.last_t is None or r[0] > self.last_t):
             self.last_t = r[0]
+            # readings taken before the database was open, at or before that one (the clock stepped back): their
+            # per-app minutes are dropped, finished or not, so they add nothing to a minute the last run covered
+            cut = r[0] - r[0] % 60
+            self.app_done = [row for row in self.app_done if row[0] > cut]
+            if self.app_min is not None and self.app_min <= cut:
+                self.app_min, self.app_n, self.app_acc = None, 0, {}
 
     def _history_start(self, con):
         """When the history begins: the oldest row in any table, else now. The panel reads it to know how far

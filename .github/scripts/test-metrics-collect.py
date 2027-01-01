@@ -379,6 +379,26 @@ class Apps(Base):
         self.assertEqual(after, before)
         self.assertEqual({r[2] for r in after if r[1] == qb}, {10.0})
 
+    def test_a_restart_after_a_step_back_adds_no_row_for_a_quiet_unit(self):
+        nginx = "system.slice/nginx.service"
+        self.box.units[nginx] = [0, 40 * MiB, 0]  # quiet: no row in the minutes already stored
+        self.box.write()
+        self.c.sample()
+        self.run_for(120)
+        self.c.flush()
+        self.c.close()
+        self.clock.go(5, wall=T0 + 90)            # restarted after the clock stepped back 30 s
+        self.box.units[nginx][1] = 80 * MiB       # busy now
+        self.box.write()
+        self.c = self.new()
+        self.c.sample()
+        self.run_for(40)                          # the reading before the database is open falls in minute T0+60
+        self.c.flush()
+        self.assertEqual([r[0] for r in app_rows(self.db, "app_m1") if r[1] == nginx and r[0] <= T0 + 60], [])
+        self.run_for(60)                          # past the newest stored reading: it counts again
+        self.c.flush()
+        self.assertTrue([r for r in app_rows(self.db, "app_m1") if r[1] == nginx and r[0] > T0 + 60])
+
     def test_a_long_busy_spell_keeps_every_units_minutes(self):
         for i in range(150):                      # a box with many busy containers
             self.box.units["system.slice/docker-{:04d}.scope".format(i)] = [0, 60 * MiB, 0]
